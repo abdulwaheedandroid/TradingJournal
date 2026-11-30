@@ -82,7 +82,7 @@ internal fun <T> CatalogPicker(
             expanded = !expanded
         }
         DropdownMenu(expanded, onDismissRequest = { expanded = false }) {
-            Field("Search ${itemName}s", search, { search = it }, Modifier.width(210.dp).padding(horizontal = 8.dp))
+            Field("Search", search, { search = it }, Modifier.width(210.dp).padding(horizontal = 8.dp))
             val matches = entries.filter { display(it).contains(search.trim(), ignoreCase = true) }
             matches.forEach { entry ->
                 DropdownMenuItem(text = { Text(display(entry), maxLines = 2, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis) },
@@ -124,12 +124,12 @@ internal fun TradingReasonSettings(journal: Journal, ui: UiState) {
     var editing by remember { mutableStateOf<Long?>(null) }
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically) {
-        Text("Trading Reasons", style = MaterialTheme.typography.titleLarge)
-        OutlinedButton(onClick = { adding = !adding; editing = null }) { Text("Add Reason") }
+        Text("Trading Strategies", style = MaterialTheme.typography.titleLarge)
+        OutlinedButton(onClick = { adding = !adding; editing = null }) { Text("Add Strategy") }
     }
     if (adding) {
-        CatalogNameForm("Trading reason", saveLabel = "Save Reason", onCancel = { adding = false }) { name ->
-            ui.action("Trading reason added.") {
+        CatalogNameForm("Trading strategy", saveLabel = "Save Strategy", onCancel = { adding = false }) { name ->
+            ui.action("Trading strategy added.") {
                 withContext(journalIo) { journal.addTradingReason(name) }
                 ui.refresh()
                 adding = false
@@ -137,7 +137,7 @@ internal fun TradingReasonSettings(journal: Journal, ui: UiState) {
         }
     }
     if (ui.reasons.isEmpty()) {
-        Text("No trading reasons added yet.")
+        Text("No trading strategies added yet.")
     } else {
         Column(Modifier.fillMaxWidth()) {
             ui.reasons.forEachIndexed { index, reason ->
@@ -148,8 +148,8 @@ internal fun TradingReasonSettings(journal: Journal, ui: UiState) {
                 }
                 if (editing == reason.id) {
                     key(reason.id) {
-                        CatalogNameForm("Trading reason", reason.name, "Save changes", { editing = null }) { name ->
-                            ui.action("Trading reason updated.") {
+                        CatalogNameForm("Trading strategy", reason.name, "Save changes", { editing = null }) { name ->
+                            ui.action("Trading strategy updated.") {
                                 withContext(journalIo) { journal.renameTradingReason(reason.id, name) }
                                 ui.refresh()
                                 editing = null

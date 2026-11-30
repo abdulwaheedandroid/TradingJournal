@@ -90,7 +90,8 @@ private fun journalPath(): Path {
 }
 
 internal enum class Screen(val label: String) {
-    Dashboard("Dashboard"), Calculator("Trade Calculator"), History("Trade History"), Settings("Settings")
+    Dashboard("Dashboard"), Calculator("Trade Calculator"), History("Trade History"),
+    Weekly("Weekly Journal"), Strategy("Strategy Rules"), Settings("Settings")
 }
 
 @Composable
@@ -125,6 +126,8 @@ private fun JournalApp(journal: Journal) {
                 Screen.Dashboard -> Dashboard(journal, ui)
                 Screen.Calculator -> Calculator(journal, ui)
                 Screen.History -> History(journal, ui)
+                Screen.Weekly -> WeeklyJournal(journal, ui)
+                Screen.Strategy -> StrategyRulesScreen(journal, ui)
                 Screen.Settings -> SettingsScreen(journal, ui)
             }
         }
@@ -276,6 +279,7 @@ private fun SeriesCard(label: String, latest: BigDecimal, values: List<BigDecima
 
 @Composable
 private fun Calculator(journal: Journal, ui: UiState) {
+    var reviewingStrategy by remember { mutableStateOf(false) }
     var direction by remember { mutableStateOf(Direction.Long) }
     var entry by remember { mutableStateOf("") }
     var stop by remember { mutableStateOf("") }
@@ -284,6 +288,7 @@ private fun Calculator(journal: Journal, ui: UiState) {
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(14.dp)) {
         Heading("Trade Calculator")
+        OutlinedButton(onClick = { reviewingStrategy = true }) { Text("Review strategy rules") }
         val savedSettings = ui.settings
         val balance = ui.equity.lastOrNull()?.equity
         if (savedSettings == null || balance == null) {
@@ -355,6 +360,11 @@ private fun Calculator(journal: Journal, ui: UiState) {
                 }
             }
         }
+    }
+    if (reviewingStrategy) {
+        AlertDialog(onDismissRequest = { reviewingStrategy = false },
+            text = { Box(Modifier.heightIn(max = 420.dp)) { StrategyRulesScreen(journal, ui) } },
+            confirmButton = { TextButton(onClick = { reviewingStrategy = false }) { Text("Done") } })
     }
 }
 

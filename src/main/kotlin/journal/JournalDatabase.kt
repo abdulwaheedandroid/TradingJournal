@@ -22,7 +22,9 @@ internal const val REASON_CATALOG_VERSION = 6
 internal const val TRADE_FEEDBACK_VERSION = 7
 internal const val REASON_ID_VERSION = 8
 internal const val TIMEFRAME_VERSION = 9
-internal const val JOURNAL_VERSION = TIMEFRAME_VERSION
+internal const val WEEKLY_REVIEW_VERSION = 10
+internal const val SHARED_STRATEGY_VERSION = 11
+internal const val JOURNAL_VERSION = SHARED_STRATEGY_VERSION
 internal const val QUICK_TRADE_COLUMNS = "id,pair,direction,entry,stop,target,exit,quantity,fees,reason,closed,pnl,picture"
 internal const val PAIR_COLUMNS = "id,name,archived"
 
@@ -106,7 +108,8 @@ internal interface JournalDao {
 
 @Database(
     entities = [SettingsRow::class, TradeRow::class, FillRow::class, TransferRow::class,
-        QuickTradeRow::class, TradingPairRow::class, TradingReasonRow::class, TradingTimeframeRow::class],
+        QuickTradeRow::class, TradingPairRow::class, TradingReasonRow::class, TradingTimeframeRow::class,
+        WeeklyReviewRow::class],
     version = JOURNAL_VERSION
 )
 internal abstract class JournalDatabase : RoomDatabase() {
@@ -150,10 +153,45 @@ internal data class QuickTradeRow(
 )
 
 @Entity(tableName = "trading_reasons", indices = [Index(value = ["name"], unique = true)])
-internal data class TradingReasonRow(@PrimaryKey val id: Long, val name: String)
+internal data class TradingReasonRow(
+    @PrimaryKey val id: Long, val name: String, @ColumnInfo(defaultValue = "''") val rules: String
+)
 
 @Entity(tableName = "trading_timeframes", indices = [Index(value = ["name"], unique = true)])
 internal data class TradingTimeframeRow(@PrimaryKey val id: Long, val name: String, val archived: Boolean)
+
+@Entity(tableName = "weekly_reviews")
+internal data class WeeklyReviewRow(@PrimaryKey val monday: String, val notes: String)
+
+internal val addSharedStrategies = object : Migration(WEEKLY_REVIEW_VERSION, SHARED_STRATEGY_VERSION) {
+    override fun migrate(connection: SQLiteConnection) {
+        connection.execSQL("ALTER TABLE trading_reasons ADD COLUMN rules TEXT NOT NULL DEFAULT ''")
+        legacyStrategyStatements("main").forEach { connection.execSQL(it) }
+        connection.execSQL("DROP TABLE strategies")
+    }
+}
+
+// Version 10 stored checklists separately. Match existing strategy names and register any new ones.
+internal fun legacyStrategyStatements(source: String): List<String> = listOf(
+    """
+    INSERT INTO main.trading_reasons(name)
+    SELECT MIN(s.name) FROM $source.strategies s
+    WHERE NOT EXISTS (SELECT 1 FROM main.trading_reasons r WHERE r.name = s.name COLLATE NOCASE)
+    GROUP BY s.name COLLATE NOCASE
+    """.trimIndent(),
+    """
+    UPDATE main.trading_reasons AS r SET rules = (
+        SELECT group_concat(s.rules, char(10)) FROM $source.strategies s WHERE s.name = r.name COLLATE NOCASE
+    ) WHERE EXISTS (SELECT 1 FROM $source.strategies s WHERE s.name = r.name COLLATE NOCASE)
+    """.trimIndent()
+)
+
+internal val addWeeklyReviews = object : Migration(TIMEFRAME_VERSION, WEEKLY_REVIEW_VERSION) {
+    override fun migrate(connection: SQLiteConnection) {
+        connection.execSQL("CREATE TABLE weekly_reviews (monday TEXT PRIMARY KEY NOT NULL, notes TEXT NOT NULL)")
+        connection.execSQL("CREATE TABLE strategies (name TEXT PRIMARY KEY NOT NULL, rules TEXT NOT NULL)")
+    }
+}
 
 internal val addTradingTimeframes = object : Migration(REASON_ID_VERSION, TIMEFRAME_VERSION) {
     override fun migrate(connection: SQLiteConnection) {

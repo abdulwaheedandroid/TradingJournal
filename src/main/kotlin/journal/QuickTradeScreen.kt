@@ -66,7 +66,7 @@ internal fun DashboardTrades(journal: Journal, ui: UiState) {
                 pairFilter = it?.id
             }
             if (ui.quickTrades.isNotEmpty()) {
-                Choice("Reason", selectedReason, listOf(null) + ui.reasons, display = { it?.name ?: "All reasons" }) {
+                Choice("Strategy", selectedReason, listOf(null) + ui.reasons, display = { it?.name ?: "All strategies" }) {
                     reasonFilter = it?.id
                 }
             }
@@ -101,7 +101,7 @@ internal fun DashboardTrades(journal: Journal, ui: UiState) {
                     Text("Quantity ${trade.quantity.display()}   ·   Fees ${trade.fees.display()} ${trade.quote}")
                     Text("Net P&L  ${trade.pnl.display()} ${trade.quote}", style = MaterialTheme.typography.titleMedium)
                     Text("Outcome · ${trade.pnl.tradeOutcome}")
-                    Text("Trade reason", style = MaterialTheme.typography.labelLarge)
+                    Text("Trading strategy", style = MaterialTheme.typography.labelLarge)
                     Text(trade.reason)
                     if (trade.feedback.isNotBlank()) {
                         Text("Trade feedback", style = MaterialTheme.typography.labelLarge)
@@ -187,7 +187,7 @@ private fun QuickTradeForm(journal: Journal, ui: UiState, close: () -> Unit) {
                     style = MaterialTheme.typography.labelLarge)
                 Field("Trade feedback (optional)", feedback, { feedback = it }, multiline = true)
                 ClosedAtPicker(closedAt) { closedAt = it }
-                CatalogPicker("trading reason", "reason", ui.reasons, reason?.name, "Trading reason",
+                CatalogPicker("trading strategy", "strategy", ui.reasons, reason?.name, "Trading strategy",
                     display = TradingReason::name, onSelect = { reasonId = it.id }, onAdd = { name ->
                         val saved = withContext(journalIo) { journal.addTradingReason(name) }
                         ui.refresh()
@@ -216,7 +216,7 @@ private fun QuickTradeForm(journal: Journal, ui: UiState, close: () -> Unit) {
                     selectedTimeframe == null -> "Select a timeframe."
                     selectedSide == null -> "Select Long or Short."
                     selectedPicture == null -> "Attach a PNG or JPEG screenshot."
-                    selectedReason == null -> "Select a trading reason."
+                    selectedReason == null -> "Select a trading strategy."
                     else -> null
                 }
                 if (selectedPair == null || selectedTimeframe == null || selectedSide == null ||

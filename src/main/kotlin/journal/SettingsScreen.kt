@@ -18,7 +18,7 @@ import kotlinx.coroutines.launch
 
 private enum class SettingsSection(val label: String) {
     Calculator("Calculator"), Pairs("Trading Pairs"), Timeframes("Timeframes"),
-    Reasons("Trading Reasons"), Database("Database")
+    Reasons("Trading Strategies"), Database("Database")
 }
 
 @Composable
@@ -166,7 +166,7 @@ private fun DatabaseSettings(journal: Journal, ui: UiState) {
     OutlinedCard(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("Back up your journal", style = MaterialTheme.typography.titleMedium)
-            Text("Save a copy of your trades, settings, trading pairs, timeframes, reasons, and pictures.")
+            Text("Save a copy of your trades, settings, trading pairs, timeframes, strategies, and pictures.")
             OutlinedButton(modifier = Modifier.align(Alignment.Start), onClick = {
                 ui.action {
                     chooseFile("Save database backup", "TradingJournal-Backup.sqlite3")?.let {

@@ -295,6 +295,7 @@ class JournalTest {
             db.execSQL("DROP TABLE trading_reasons")
             db.execSQL("DROP TABLE trading_timeframes")
             db.execSQL("ALTER TABLE legacy_reasons RENAME TO trading_reasons")
+            db.execSQL("DROP TABLE weekly_reviews")
             db.execSQL("PRAGMA user_version=7")
         }
         val legacyRestore = open(directory.resolve("restored-v7.sqlite3"))
@@ -367,6 +368,7 @@ class JournalTest {
             db.execSQL("DROP TABLE trading_pairs")
             db.execSQL("DROP TABLE trading_reasons")
             db.execSQL("DROP TABLE trading_timeframes")
+            db.execSQL("DROP TABLE weekly_reviews")
             db.execSQL("PRAGMA user_version=4")
         }
         val toMigrate = Files.copy(old, directory.resolve("to-migrate.sqlite3"))
@@ -437,6 +439,8 @@ class JournalTest {
             db.execSQL("CREATE INDEX index_quick_trades_pair_id ON quick_trades(pair_id)")
             db.execSQL("CREATE INDEX index_quick_trades_reason_id ON quick_trades(reason_id)")
             db.execSQL("DROP TABLE trading_timeframes")
+            db.execSQL("DROP TABLE weekly_reviews")
+            db.execSQL("ALTER TABLE trading_reasons DROP COLUMN rules")
             db.execSQL("PRAGMA user_version=8")
         }
         val migrated = open(Files.copy(legacy, directory.resolve("migrated.sqlite3")))
@@ -450,6 +454,86 @@ class JournalTest {
             assertEquals(null, original.timeframe)
             assertTrue(!original.hasPicture)
         }
+    }
+
+    @Test
+    fun savesWeeklyReviewsAndStrategyRulesInBackupsAndRestoresVersionNine() {
+        val directory = temporary.root.toPath()
+        val journal = open(directory.resolve("live.sqlite3"))
+        val monday = java.time.LocalDate.parse("2026-11-30")
+        journal.saveWeeklyReview(monday, "Wait for confirmation before entering.")
+        journal.saveWeeklyReview(monday.minusWeeks(1), "Earlier review")
+        journal.saveWeeklyReview(monday.minusWeeks(1), "")
+        assertFailsWith<IllegalArgumentException> { journal.saveWeeklyReview(monday.plusDays(1), "Invalid date") }
+        val strategy = journal.addTradingReason("Support")
+        journal.saveStrategyRules(strategy.id, " Hold support  \n\n Define invalidation ")
+        assertFailsWith<IllegalArgumentException> { journal.addTradingReason("support") }
+        journal.renameTradingReason(strategy.id, "Support Area")
+        val saved = journal.snapshot().reasons.single()
+        assertEquals(strategy.id, saved.id)
+        assertEquals("Support Area", saved.name)
+        assertEquals(listOf("Hold support", "Define invalidation"), strategyRules(saved.rules))
+        val backup = directory.resolve("backup.sqlite3")
+        journal.backup(backup)
+        val restored = open(directory.resolve("restored.sqlite3"))
+        restored.restore(backup)
+        assertEquals(journal.snapshot(), restored.snapshot())
+        assertEquals(mapOf(monday to "Wait for confirmation before entering."), restored.snapshot().weeklyReviews)
+
+        val older = Files.copy(backup, directory.resolve("v9.sqlite3"))
+        BundledSQLiteDriver().open(older.toString()).use { db ->
+            db.execSQL("DROP TABLE weekly_reviews")
+            db.execSQL("ALTER TABLE trading_reasons DROP COLUMN rules")
+            db.execSQL("PRAGMA user_version=9")
+        }
+        restored.restore(older)
+        for (updated in listOf(restored, open(Files.copy(older, directory.resolve("migrated-v9.sqlite3"))))) {
+            assertTrue(updated.snapshot().weeklyReviews.isEmpty())
+            assertEquals("", updated.snapshot().reasons.single().rules)
+        }
+    }
+
+    @Test
+    fun migratesAndRestoresStandaloneStrategyRulesIntoTheTradeCatalog() {
+        val directory = temporary.root.toPath()
+        val journal = open(directory.resolve("live.sqlite3"))
+        val strategy = journal.addTradingReason("Support")
+        val older = directory.resolve("v10.sqlite3")
+        journal.backup(older)
+        BundledSQLiteDriver().open(older.toString()).use { db ->
+            db.execSQL("ALTER TABLE trading_reasons DROP COLUMN rules")
+            db.execSQL("CREATE TABLE strategies (name TEXT PRIMARY KEY NOT NULL, rules TEXT NOT NULL)")
+            db.execSQL("INSERT INTO strategies VALUES ('support', 'Hold support'), ('Breakout', 'Check volume')")
+            db.execSQL("PRAGMA user_version=10")
+        }
+        journal.restore(older)
+        val migrated = open(Files.copy(older, directory.resolve("migrated-v10.sqlite3")))
+        for (updated in listOf(journal, migrated)) {
+            val entries = updated.snapshot().reasons.associateBy { it.name }
+            assertEquals(setOf("Support", "Breakout"), entries.keys)
+            assertEquals(strategy.id, entries.getValue("Support").id)
+            assertEquals("Hold support", entries.getValue("Support").rules)
+            assertEquals("Check volume", entries.getValue("Breakout").rules)
+        }
+    }
+
+    @Test
+    fun reviewGroupsClosedTradesByLocalWeekAndKeepsQuoteCurrenciesSeparate() {
+        val zone = java.time.ZoneId.of("Asia/Karachi")
+        val close = Instant.parse("2026-11-29T20:00:00Z")
+        val usd = QuickTrade("BTC/USDT", Direction.Long, d("100"), d("95"), d("110"), d("98"),
+            d("1"), d("0"), "Support", close)
+        val eur = usd.copy(pair = "BTC/EUR", exit = d("103"))
+        val earlier = usd.copy(closed = close.minusSeconds(3601))
+        val records = listOf(usd, eur, earlier).mapIndexed { index, trade ->
+            LoggedTrade(index.toLong(), trade, false, 1, 1, "5m")
+        }
+        val trades = reviewTrades(emptyList(), records, zone)
+        val monday = java.time.LocalDate.parse("2026-11-30")
+        val week = trades.filter { it.day.weekStart() == monday }
+        assertEquals(2, week.size)
+        assertEquals(mapOf("EUR" to d("3"), "USDT" to d("-2")), week.pnlByQuote())
+        assertEquals("Support", week.single { it.pnl.signum() < 0 }.reason)
     }
 
     @Test

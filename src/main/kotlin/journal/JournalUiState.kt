@@ -21,6 +21,7 @@ internal class UiState(private val journal: Journal, private val scope: Coroutin
     val equity get() = snapshot.equity
     val quickTrades get() = snapshot.quickTrades
     val timeframes get() = snapshot.timeframes
+    val weeklyReviews get() = snapshot.weeklyReviews
     val pairs get() = snapshot.pairs
     val reasons: List<TradingReason> get() = snapshot.reasons
     var screen by mutableStateOf(Screen.Dashboard)

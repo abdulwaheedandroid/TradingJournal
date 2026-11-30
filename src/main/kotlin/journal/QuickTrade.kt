@@ -22,7 +22,7 @@ internal data class QuickTrade(
     init {
         validatePair(pair)
         require(stop.signum() > 0 && target.signum() > 0) { "Stop loss and take profit must be positive." }
-        require(reason.isNotBlank()) { "Enter your reason for taking the trade." }
+        require(reason.isNotBlank()) { "Enter a trading strategy." }
     }
 
     val quote get() = pair.substringAfter('/')
@@ -56,7 +56,7 @@ internal fun validatePair(pair: String) {
 
 internal data class TradingPair(val id: Long, val name: String, val archived: Boolean)
 
-internal data class TradingReason(val id: Long, val name: String)
+internal data class TradingReason(val id: Long, val name: String, val rules: String = "")
 
 internal data class TradingTimeframe(val id: Long, val name: String, val archived: Boolean)
 

@@ -5,3 +5,10 @@
 /.idea/
 *.sqlite3
 *.sqlite3-*
+*.sqlite
+*.sqlite-*
+*.db
+*.db-*
+*.db3
+*.db3-*
+*.csv
