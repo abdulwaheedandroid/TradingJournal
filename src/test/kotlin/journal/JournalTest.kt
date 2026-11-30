@@ -268,7 +268,24 @@ class JournalTest {
         val reopened = open(file)
         val snapshot = reopened.snapshot()
         assertEquals(listOf(eur, short, trade), snapshot.quickTrades.map { it.trade })
+        assertEquals(mapOf(reason.id to 3), strategyTradeCounts(snapshot.trades, snapshot.quickTrades))
+        val outcomes = dashboardOutcomes(snapshot.quickTrades.map { it.trade.pnl })
+        assertEquals(DashboardOutcomes(2, 1, 0), outcomes)
+        assertAmount("66.7", outcomes.winRate)
+        val filter = DashboardTradeFilter(ethEur.id, reason.id)
+        val filtered = dashboardOutcomes(snapshot.quickTrades.filter { filter.matches(it.pairId, it.reasonId) }
+            .map { it.trade.pnl })
+        assertEquals(DashboardOutcomes(0, 1, 0), filtered)
+        assertAmount("0", filtered.winRate)
+        assertAmount("50", dashboardOutcomes(listOf(d("1"), d("0"))).winRate)
+        assertNull(dashboardOutcomes(emptyList()).winRate)
         assertAmount("1038.75", snapshot.equity.last().equity)
+        val opening = snapshot.equity.first().equity
+        val market = equitySeries(opening, snapshot.equityEvents, DashboardTradeFilter(ethUsdt.id, reason.id))
+        assertAmount("38.75", market.last().tradingPnl)
+        val nonUsdt = equitySeries(opening, snapshot.equityEvents, DashboardTradeFilter(ethEur.id, reason.id))
+        assertEquals(1, nonUsdt.size)
+        assertAmount("0", nonUsdt.last().tradingPnl)
         assertTrue(picture.contentEquals(reopened.quickTradePicture(longId)))
 
         val restored = open(directory.resolve("restored.sqlite3"))
@@ -296,6 +313,10 @@ class JournalTest {
             db.execSQL("DROP TABLE trading_timeframes")
             db.execSQL("ALTER TABLE legacy_reasons RENAME TO trading_reasons")
             db.execSQL("DROP TABLE weekly_reviews")
+            db.execSQL("DROP TABLE required_strategy_rules")
+            db.execSQL("DROP TABLE strategy_rule_pictures")
+            db.execSQL("DROP TABLE planned_trade_details")
+            db.execSQL("DROP TABLE trade_numbers")
             db.execSQL("PRAGMA user_version=7")
         }
         val legacyRestore = open(directory.resolve("restored-v7.sqlite3"))
@@ -369,6 +390,10 @@ class JournalTest {
             db.execSQL("DROP TABLE trading_reasons")
             db.execSQL("DROP TABLE trading_timeframes")
             db.execSQL("DROP TABLE weekly_reviews")
+            db.execSQL("DROP TABLE required_strategy_rules")
+            db.execSQL("DROP TABLE strategy_rule_pictures")
+            db.execSQL("DROP TABLE planned_trade_details")
+            db.execSQL("DROP TABLE trade_numbers")
             db.execSQL("PRAGMA user_version=4")
         }
         val toMigrate = Files.copy(old, directory.resolve("to-migrate.sqlite3"))
@@ -440,7 +465,13 @@ class JournalTest {
             db.execSQL("CREATE INDEX index_quick_trades_reason_id ON quick_trades(reason_id)")
             db.execSQL("DROP TABLE trading_timeframes")
             db.execSQL("DROP TABLE weekly_reviews")
+            db.execSQL("ALTER TABLE trading_reasons DROP COLUMN candle_patterns")
             db.execSQL("ALTER TABLE trading_reasons DROP COLUMN rules")
+            db.execSQL("DROP TABLE required_strategy_rules")
+            db.execSQL("DROP TABLE strategy_rule_pictures")
+            db.execSQL("ALTER TABLE trading_reasons DROP COLUMN notes")
+            db.execSQL("DROP TABLE planned_trade_details")
+            db.execSQL("DROP TABLE trade_numbers")
             db.execSQL("PRAGMA user_version=8")
         }
         val migrated = open(Files.copy(legacy, directory.resolve("migrated.sqlite3")))
@@ -483,7 +514,13 @@ class JournalTest {
         val older = Files.copy(backup, directory.resolve("v9.sqlite3"))
         BundledSQLiteDriver().open(older.toString()).use { db ->
             db.execSQL("DROP TABLE weekly_reviews")
+            db.execSQL("ALTER TABLE trading_reasons DROP COLUMN candle_patterns")
             db.execSQL("ALTER TABLE trading_reasons DROP COLUMN rules")
+            db.execSQL("DROP TABLE required_strategy_rules")
+            db.execSQL("DROP TABLE strategy_rule_pictures")
+            db.execSQL("ALTER TABLE trading_reasons DROP COLUMN notes")
+            db.execSQL("DROP TABLE planned_trade_details")
+            db.execSQL("DROP TABLE trade_numbers")
             db.execSQL("PRAGMA user_version=9")
         }
         restored.restore(older)
@@ -501,9 +538,15 @@ class JournalTest {
         val older = directory.resolve("v10.sqlite3")
         journal.backup(older)
         BundledSQLiteDriver().open(older.toString()).use { db ->
+            db.execSQL("ALTER TABLE trading_reasons DROP COLUMN candle_patterns")
             db.execSQL("ALTER TABLE trading_reasons DROP COLUMN rules")
             db.execSQL("CREATE TABLE strategies (name TEXT PRIMARY KEY NOT NULL, rules TEXT NOT NULL)")
             db.execSQL("INSERT INTO strategies VALUES ('support', 'Hold support'), ('Breakout', 'Check volume')")
+            db.execSQL("DROP TABLE required_strategy_rules")
+            db.execSQL("DROP TABLE strategy_rule_pictures")
+            db.execSQL("ALTER TABLE trading_reasons DROP COLUMN notes")
+            db.execSQL("DROP TABLE planned_trade_details")
+            db.execSQL("DROP TABLE trade_numbers")
             db.execSQL("PRAGMA user_version=10")
         }
         journal.restore(older)
@@ -518,6 +561,279 @@ class JournalTest {
     }
 
     @Test
+    fun acceptedCandlePatternsSurviveBackup() {
+        val directory = temporary.root.toPath()
+        val journal = open(directory.resolve("live.sqlite3"))
+        val strategy = journal.addTradingReason("Support")
+        val accepted = listOf("Hammer", "Bullish Engulfing", "Custom rejection")
+        journal.saveStrategyRules(strategy.id, "Wait for the close", accepted + " hammer ")
+        val saved = journal.snapshot().reasons.single()
+        assertEquals(accepted, saved.candlePatterns)
+        assertEquals("Wait for the close", saved.rules)
+
+        val backup = directory.resolve("backup.sqlite3")
+        journal.backup(backup)
+        val restored = open(directory.resolve("restored.sqlite3"))
+        restored.restore(backup)
+        assertEquals(saved, restored.snapshot().reasons.single())
+
+        val older = Files.copy(backup, directory.resolve("v11.sqlite3"))
+        BundledSQLiteDriver().open(older.toString()).use { db ->
+            db.execSQL("ALTER TABLE trading_reasons DROP COLUMN candle_patterns")
+            db.execSQL("DROP TABLE required_strategy_rules")
+            db.execSQL("DROP TABLE strategy_rule_pictures")
+            db.execSQL("ALTER TABLE trading_reasons DROP COLUMN notes")
+            db.execSQL("DROP TABLE planned_trade_details")
+            db.execSQL("DROP TABLE trade_numbers")
+            db.execSQL("PRAGMA user_version=11")
+        }
+        restored.restore(older)
+        val migrated = open(Files.copy(older, directory.resolve("migrated-v11.sqlite3")))
+        for (updated in listOf(restored, migrated)) {
+            assertEquals(saved.copy(candlePatterns = emptyList()), updated.snapshot().reasons.single())
+        }
+    }
+
+    @Test
+    fun rulePicturesFollowEditedRulesAndSurviveBackup() {
+        val directory = temporary.root.toPath()
+        val journal = open(directory.resolve("live.sqlite3"))
+        val strategy = journal.addTradingReason("Support")
+        val picture = tradePicture()
+        val patterns = listOf("Hammer")
+        journal.saveStrategyRules(strategy.id, "First rule\nSecond rule", patterns,
+            mapOf(1 to RulePicture.New(picture), CANDLE_RULE_SLOT to RulePicture.New(picture)))
+        assertEquals(setOf(1, CANDLE_RULE_SLOT), journal.snapshot().reasons.single().pictureSlots)
+        assertEquals(null, journal.strategyRulePicture(strategy.id, 0))
+        assertTrue(picture.contentEquals(journal.strategyRulePicture(strategy.id, 1)))
+
+        journal.saveStrategyRules(strategy.id, "Updated second rule", patterns,
+            mapOf(0 to RulePicture.Existing(1), CANDLE_RULE_SLOT to RulePicture.Existing(CANDLE_RULE_SLOT)))
+        assertTrue(picture.contentEquals(journal.strategyRulePicture(strategy.id, 0)))
+        assertEquals(null, journal.strategyRulePicture(strategy.id, 1))
+        assertFailsWith<IllegalArgumentException> {
+            journal.saveStrategyRules(strategy.id, "Updated second rule", patterns, mapOf(2 to RulePicture.New(picture)))
+        }
+        assertTrue(picture.contentEquals(journal.strategyRulePicture(strategy.id, 0)))
+
+        val backup = directory.resolve("backup.sqlite3")
+        journal.backup(backup)
+        val restored = open(directory.resolve("restored.sqlite3"))
+        restored.restore(backup)
+        assertEquals(journal.snapshot(), restored.snapshot())
+        assertTrue(picture.contentEquals(restored.strategyRulePicture(strategy.id, 0)))
+        assertTrue(picture.contentEquals(restored.strategyRulePicture(strategy.id, CANDLE_RULE_SLOT)))
+        restored.saveStrategyRules(strategy.id, "Updated second rule", patterns)
+        assertTrue(restored.snapshot().reasons.single().pictureSlots.isEmpty())
+
+        val older = Files.copy(backup, directory.resolve("v12.sqlite3"))
+        BundledSQLiteDriver().open(older.toString()).use { db ->
+            db.execSQL("DROP TABLE required_strategy_rules")
+            db.execSQL("DROP TABLE strategy_rule_pictures")
+            db.execSQL("ALTER TABLE trading_reasons DROP COLUMN notes")
+            db.execSQL("DROP TABLE planned_trade_details")
+            db.execSQL("DROP TABLE trade_numbers")
+            db.execSQL("PRAGMA user_version=12")
+        }
+        restored.restore(older)
+        val migrated = open(Files.copy(older, directory.resolve("migrated-v12.sqlite3")))
+        val expected = journal.snapshot().reasons.single().copy(pictureSlots = emptySet())
+        assertEquals(expected, restored.snapshot().reasons.single())
+        assertEquals(expected, migrated.snapshot().reasons.single())
+    }
+
+    @Test
+    fun requiredRulesKeepPicturesWhenMovingBetweenStrategiesAndSurviveBackup() {
+        val directory = temporary.root.toPath()
+        val journal = open(directory.resolve("live.sqlite3"))
+        val support = journal.addTradingReason("Support")
+        val breakout = journal.addTradingReason("Breakout")
+        val rule = "Check for at least a 1:2 risk-to-reward ratio"
+        val picture = tradePicture()
+        journal.saveStrategyRules(support.id, rule, pictures = mapOf(0 to RulePicture.New(picture)))
+        journal.saveStrategyRules(support.id, "", sharedRules = listOf(RequiredRuleEdit(rule, RulePicture.Existing(0))))
+        val shared = journal.snapshot()
+        assertEquals(listOf(RequiredRule(0, rule, true)), shared.requiredRules)
+        assertTrue(shared.reasons.all { it.rules.isEmpty() && it.pictureSlots.isEmpty() })
+        assertTrue(picture.contentEquals(journal.strategyRulePicture(null, 0)))
+        journal.saveStrategyRules(breakout.id, "Check volume")
+        assertEquals(shared.requiredRules, journal.snapshot().requiredRules)
+
+        val backup = directory.resolve("shared.sqlite3")
+        journal.backup(backup)
+        val restored = open(directory.resolve("restored.sqlite3"))
+        restored.restore(backup)
+        assertEquals(journal.snapshot(), restored.snapshot())
+        assertTrue(picture.contentEquals(restored.strategyRulePicture(null, 0)))
+        restored.saveStrategyRules(breakout.id, rule,
+            pictures = mapOf(0 to RulePicture.Existing(0, shared = true)), sharedRules = emptyList())
+        assertTrue(restored.snapshot().requiredRules.isEmpty())
+        assertTrue(picture.contentEquals(restored.strategyRulePicture(breakout.id, 0)))
+
+        val older = Files.copy(backup, directory.resolve("v13.sqlite3"))
+        BundledSQLiteDriver().open(older.toString()).use { db ->
+            db.execSQL("DROP TABLE required_strategy_rules")
+            db.execSQL("ALTER TABLE trading_reasons DROP COLUMN notes")
+            db.execSQL("DROP TABLE planned_trade_details")
+            db.execSQL("DROP TABLE trade_numbers")
+            db.execSQL("PRAGMA user_version=13")
+        }
+        restored.restore(older)
+        val migrated = open(Files.copy(older, directory.resolve("migrated-v13.sqlite3")))
+        for (updated in listOf(restored, migrated)) {
+            assertTrue(updated.snapshot().requiredRules.isEmpty())
+            assertEquals(journal.snapshot().reasons, updated.snapshot().reasons)
+        }
+    }
+
+    @Test
+    fun strategyNotesStayWithTheirStrategyAndSurviveBackup() {
+        val directory = temporary.root.toPath()
+        val journal = open(directory.resolve("live.sqlite3"))
+        val support = journal.addTradingReason("Support")
+        val breakout = journal.addTradingReason("Breakout")
+        val notes = "Wait for confirmation.\nAvoid entries before the candle closes."
+        journal.saveStrategyRules(support.id, "Check the zone")
+        journal.saveStrategyNotes(support.id, notes)
+        journal.renameTradingReason(support.id, "Support Area")
+        journal.saveStrategyRules(support.id, "Check the zone twice")
+        assertEquals(notes, journal.snapshot().reasons.single { it.id == support.id }.notes)
+        assertEquals("", journal.snapshot().reasons.single { it.id == breakout.id }.notes)
+
+        val backup = directory.resolve("notes.sqlite3")
+        journal.backup(backup)
+        val restored = open(directory.resolve("restored.sqlite3"))
+        restored.restore(backup)
+        assertEquals(journal.snapshot(), restored.snapshot())
+        restored.saveStrategyNotes(support.id, "")
+        assertEquals("", restored.snapshot().reasons.single { it.id == support.id }.notes)
+
+        val older = Files.copy(backup, directory.resolve("v14.sqlite3"))
+        BundledSQLiteDriver().open(older.toString()).use { db ->
+            db.execSQL("ALTER TABLE trading_reasons DROP COLUMN notes")
+            db.execSQL("DROP TABLE planned_trade_details")
+            db.execSQL("DROP TABLE trade_numbers")
+            db.execSQL("PRAGMA user_version=14")
+        }
+        restored.restore(older)
+        val migrated = open(Files.copy(older, directory.resolve("migrated-v14.sqlite3")))
+        val expected = journal.snapshot().reasons.map { it.copy(notes = "") }
+        assertEquals(expected, restored.snapshot().reasons)
+        assertEquals(expected, migrated.snapshot().reasons)
+    }
+
+    @Test
+    fun savedPlansKeepTradeJournalDetailsAndCountClosedPnlOnce() {
+        val directory = temporary.root.toPath()
+        val journal = open(directory.resolve("live.sqlite3"))
+        journal.saveSettings(sample())
+        val tradeId = journal.savePlan(Direction.Long, d("60000"), d("59700"), null, "Original plan notes")
+        val strategy = journal.addTradingReason("Support")
+        val timeframe = journal.addTimeframe("15m")
+        val picture = tradePicture()
+        assertFailsWith<IllegalArgumentException> {
+            journal.savePlannedTradeDetails(tradeId, strategy.id, timeframe.id, "", null)
+        }
+        val execution = PlannedExecution(
+            Fill(now, FillKind.Entry, d("60000"), d("0.01"), d("0.3")),
+            Fill(now.plusSeconds(1), FillKind.Exit, d("60700"), d("0.01"), d("0.2")),
+            BigDecimal.ZERO
+        )
+        journal.savePlannedTradeDetails(tradeId, strategy.id, timeframe.id, "Waited for confirmation", picture, execution)
+        assertFailsWith<IllegalArgumentException> {
+            journal.savePlannedTradeDetails(tradeId, strategy.id, timeframe.id, "", picture, execution)
+        }
+        journal.setTimeframeArchived(timeframe.id, true)
+        journal.savePlannedTradeDetails(tradeId, strategy.id, timeframe.id, "Reviewed after exit", null)
+        val record = journal.trades().single()
+        assertEquals(Status.Closed, record.status)
+        assertEquals("Win", record.pnl?.tradeOutcome)
+        assertEquals(listOf(execution.entry, execution.exit), record.fills)
+        assertEquals("Original plan notes", record.notes)
+        assertEquals(PlannedTradeDetails(strategy.id, "Support", timeframe.id, "15m", "Reviewed after exit", true),
+            record.details)
+        assertAmount("60000", record.averageEntry)
+        assertAmount("60700", record.averageExit)
+        assertAmount("0.5", record.totalFees)
+        assertAmount("1006.5", journal.equity().last().equity)
+        journal.transfer(d("20"))
+        val snapshot = journal.snapshot()
+        val matching = equitySeries(snapshot.equity.first().equity, snapshot.equityEvents,
+            DashboardTradeFilter(strategyId = strategy.id))
+        assertEquals(mapOf(strategy.id to 1), strategyTradeCounts(snapshot.trades + record.copy(status = Status.Planned),
+            snapshot.quickTrades))
+        assertAmount("1026.5", matching.last().equity)
+        assertAmount("6.5", matching.last().tradingPnl)
+        val unmatched = equitySeries(snapshot.equity.first().equity, snapshot.equityEvents,
+            DashboardTradeFilter(strategyId = strategy.id + 1))
+        assertAmount("1020", unmatched.last().equity)
+        assertAmount("0", unmatched.last().tradingPnl)
+        assertTrue(journal.snapshot().quickTrades.isEmpty())
+
+        val backup = directory.resolve("planned.sqlite3")
+        journal.backup(backup)
+        val restored = open(directory.resolve("restored.sqlite3"))
+        restored.restore(backup)
+        assertEquals(journal.snapshot(), restored.snapshot())
+        assertTrue(picture.contentEquals(restored.plannedTradePicture(tradeId)))
+        val export = directory.resolve("planned.csv")
+        restored.export(export)
+        assertTrue(Files.readString(export).contains("\"Reviewed after exit\",\"Support\",\"60000\",\"0.01\",\"0.5\""))
+
+        val older = Files.copy(backup, directory.resolve("v15.sqlite3"))
+        BundledSQLiteDriver().open(older.toString()).use { db ->
+            db.execSQL("DROP TABLE planned_trade_details")
+            db.execSQL("DROP TABLE trade_numbers")
+            db.execSQL("PRAGMA user_version=15")
+        }
+        restored.restore(older)
+        val migrated = open(Files.copy(older, directory.resolve("migrated-v15.sqlite3")))
+        assertEquals(record.copy(details = null), restored.trades().single())
+        assertEquals(record.copy(details = null), migrated.trades().single())
+    }
+
+    @Test
+    fun tradeNumbersAreSharedAcrossWorkflowsAndPreservedInBackups() {
+        val directory = temporary.root.toPath()
+        val journal = open(directory.resolve("live.sqlite3"))
+        journal.saveSettings(sample())
+        val pair = journal.snapshot().pairs.single()
+        val strategy = journal.addTradingReason("Support")
+        val timeframe = journal.addTimeframe("15m")
+        val quickTrade = QuickTrade(pair.name, Direction.Long, d("100"), d("95"), d("110"), d("108"),
+            d("1"), d("0"), strategy.name, now.minusSeconds(1))
+        val quickId = journal.saveQuickTrade(pair.id, strategy.id, quickTrade, tradePicture(), timeframe.id)
+        val planId = journal.savePlan(Direction.Long, d("60000"), d("59700"), null, "")
+        assertEquals(quickId, planId)
+        val quickKey = TradeKey(TradeWorkflow.Quick, quickId)
+        val planKey = TradeKey(TradeWorkflow.Planned, planId)
+        val expected = mapOf(quickKey to 1L, planKey to 2L)
+        assertEquals(expected, journal.snapshot().tradeNumbers)
+        val history = tradeHistory(journal.trades(), journal.snapshot().quickTrades, java.time.ZoneOffset.UTC,
+            null, null, null, null)
+        assertEquals(listOf(2L, 1L), history.map { expected.getValue(it.key) })
+
+        val backup = directory.resolve("numbered.sqlite3")
+        journal.backup(backup)
+        val restored = open(directory.resolve("restored.sqlite3"))
+        restored.restore(backup)
+        assertEquals(expected, restored.snapshot().tradeNumbers)
+        val backdated = restored.saveQuickTrade(pair.id, strategy.id, quickTrade.copy(closed = now.minusSeconds(60)),
+            tradePicture(), timeframe.id)
+        assertEquals(expected + (TradeKey(TradeWorkflow.Quick, backdated) to 3L), restored.snapshot().tradeNumbers)
+
+        val older = Files.copy(backup, directory.resolve("v16.sqlite3"))
+        BundledSQLiteDriver().open(older.toString()).use { db ->
+            db.execSQL("DROP TABLE trade_numbers")
+            db.execSQL("PRAGMA user_version=16")
+        }
+        restored.restore(older)
+        val migrated = open(Files.copy(older, directory.resolve("migrated-v16.sqlite3")))
+        assertEquals(expected, restored.snapshot().tradeNumbers)
+        assertEquals(expected, migrated.snapshot().tradeNumbers)
+    }
+
+    @Test
     fun reviewGroupsClosedTradesByLocalWeekAndKeepsQuoteCurrenciesSeparate() {
         val zone = java.time.ZoneId.of("Asia/Karachi")
         val close = Instant.parse("2026-11-29T20:00:00Z")
@@ -525,15 +841,21 @@ class JournalTest {
             d("1"), d("0"), "Support", close)
         val eur = usd.copy(pair = "BTC/EUR", exit = d("103"))
         val earlier = usd.copy(closed = close.minusSeconds(3601))
-        val records = listOf(usd, eur, earlier).mapIndexed { index, trade ->
+        val breakEven = usd.copy(exit = usd.entry)
+        val records = listOf(usd, eur, earlier, breakEven).mapIndexed { index, trade ->
             LoggedTrade(index.toLong(), trade, false, 1, 1, "5m")
         }
         val trades = reviewTrades(emptyList(), records, zone)
         val monday = java.time.LocalDate.parse("2026-11-30")
         val week = trades.filter { it.day.weekStart() == monday }
-        assertEquals(2, week.size)
+        assertEquals(3, week.count(ReviewOutcome.All::matches))
         assertEquals(mapOf("EUR" to d("3"), "USDT" to d("-2")), week.pnlByQuote())
-        assertEquals("Support", week.single { it.pnl.signum() < 0 }.reason)
+        assertEquals(records[0], week.single(ReviewOutcome.Losses::matches).quickTrade)
+        assertEquals(records[1], week.single(ReviewOutcome.Wins::matches).quickTrade)
+        assertEquals(records[3], week.single(ReviewOutcome.BreakEven::matches).quickTrade)
+        val history = tradeHistory(emptyList(), records, zone, monday, monday, Direction.Long, Status.Closed)
+        assertEquals(listOf(records[0], records[1], records[3]), history.map { it.quickTrade })
+        assertTrue(tradeHistory(emptyList(), records, zone, monday, monday, null, Status.Open).isEmpty())
     }
 
     @Test
@@ -550,6 +872,14 @@ class JournalTest {
         assertTrue(csv.startsWith("\uFEFF\"ID\","))
         assertTrue(csv.contains("\"'=1+\"\"2\"\"\""))
         assertTrue("previous export" !in csv)
+
+        val zone = java.time.ZoneId.of("Asia/Karachi")
+        val date = now.atZone(zone).toLocalDate()
+        assertEquals("Trade-History_2026-01-01_to_2026-01-02.csv", tradeHistoryFilename(date, date.plusDays(1)))
+        journal.export(destination, date, date, zone)
+        assertEquals(2, Files.readAllLines(destination).size)
+        journal.export(destination, date.plusDays(1), null, zone)
+        assertEquals(1, Files.readAllLines(destination).size)
     }
 
     @Test

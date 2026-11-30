@@ -19,27 +19,40 @@ internal class UiState(private val journal: Journal, private val scope: Coroutin
     val settings get() = snapshot.settings
     val trades get() = snapshot.trades
     val equity get() = snapshot.equity
+    val equityEvents get() = snapshot.equityEvents
     val quickTrades get() = snapshot.quickTrades
     val timeframes get() = snapshot.timeframes
     val weeklyReviews get() = snapshot.weeklyReviews
     val pairs get() = snapshot.pairs
     val reasons: List<TradingReason> get() = snapshot.reasons
+    val requiredRules get() = snapshot.requiredRules
     var screen by mutableStateOf(Screen.Dashboard)
-    var selected by mutableStateOf<Long?>(null)
+    var selected by mutableStateOf<TradeKey?>(null)
     var feedback by mutableStateOf<String?>(null)
     var error by mutableStateOf<String?>(null)
     var backupToRestore by mutableStateOf<Path?>(null)
     var restoreCount by mutableIntStateOf(0)
     var busy by mutableStateOf(false)
         private set
+    var showProgress by mutableStateOf(false)
+        private set
+
+    fun tradeNumber(key: TradeKey): Long? = snapshot.tradeNumbers[key]
+
+    fun openTrade(key: TradeKey) {
+        selected = key
+        feedback = null
+        screen = Screen.History
+    }
 
     suspend fun refresh() {
         snapshot = withContext(journalIo) { journal.snapshot() }
     }
 
-    fun action(message: String? = null, operation: suspend () -> Unit) {
+    fun action(message: String? = null, showProgress: Boolean = true, operation: suspend () -> Unit) {
         if (busy) return
         busy = true
+        this.showProgress = showProgress
         feedback = null
         scope.launch {
             try {
@@ -50,6 +63,7 @@ internal class UiState(private val journal: Journal, private val scope: Coroutin
             } catch (failure: Exception) {
                 error = failure.message ?: "The operation failed."
             } finally {
+                this@UiState.showProgress = false
                 busy = false
             }
         }

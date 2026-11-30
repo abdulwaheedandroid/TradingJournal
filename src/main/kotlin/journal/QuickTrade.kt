@@ -56,7 +56,23 @@ internal fun validatePair(pair: String) {
 
 internal data class TradingPair(val id: Long, val name: String, val archived: Boolean)
 
-internal data class TradingReason(val id: Long, val name: String, val rules: String = "")
+internal data class TradingReason(
+    val id: Long, val name: String, val rules: String = "", val candlePatterns: List<String> = emptyList(),
+    val pictureSlots: Set<Int> = emptySet(), val notes: String = ""
+)
+
+internal const val CANDLE_RULE_SLOT = -1
+
+internal sealed interface RulePicture {
+    data class Existing(val slot: Int, val shared: Boolean = false) : RulePicture
+    data class New(val bytes: ByteArray) : RulePicture
+}
+
+internal data class RequiredRule(val position: Int, val text: String, val hasPicture: Boolean)
+internal data class RequiredRuleEdit(val text: String, val picture: RulePicture? = null)
+
+internal fun TradingReason.hasRuleSlot(slot: Int): Boolean =
+    if (slot == CANDLE_RULE_SLOT) candlePatterns.isNotEmpty() else slot in strategyRules(rules).indices
 
 internal data class TradingTimeframe(val id: Long, val name: String, val archived: Boolean)
 

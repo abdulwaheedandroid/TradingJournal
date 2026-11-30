@@ -1,4 +1,6 @@
 import org.jetbrains.compose.desktop.application.dsl.TargetFormat
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 
 plugins {
     kotlin("jvm") version "2.2.10"
@@ -28,6 +30,27 @@ dependencies {
 }
 
 room { schemaDirectory("$projectDir/schemas") }
+
+val journalJar = tasks.named<Jar>("jar")
+val journalRuntime = configurations.named("runtimeClasspath")
+
+tasks.withType<JavaExec>().matching { it.name == "run" }.configureEach {
+    dependsOn(journalJar)
+    var launchJar: java.io.File? = null
+
+    doFirst {
+        // Keep the running JVM off the compiler's outputs, which a later build can replace.
+        val snapshot = Files.createTempFile("trading-journal-run-", ".jar").toFile()
+        snapshot.deleteOnExit()
+        launchJar = snapshot
+        Files.copy(journalJar.get().archiveFile.get().asFile.toPath(), snapshot.toPath(), StandardCopyOption.REPLACE_EXISTING)
+        classpath = files(snapshot, journalRuntime)
+    }
+
+    doLast {
+        launchJar?.delete()
+    }
+}
 
 compose.desktop {
     application {

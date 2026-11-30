@@ -12,6 +12,7 @@ internal fun strategyRules(text: String): List<String> = text.lineSequence().map
     .filter(String::isNotEmpty).toList()
 
 internal data class ReviewTrade(
+    val id: Long,
     val day: LocalDate,
     val pair: String,
     val side: Direction,
@@ -19,8 +20,15 @@ internal data class ReviewTrade(
     val pnl: BigDecimal,
     val quote: String,
     val reason: String?,
-    val feedback: String
+    val quickTrade: LoggedTrade? = null,
+    val plannedTrade: Trade? = null
 )
+
+internal enum class ReviewOutcome(val label: String, private val sign: Int?) {
+    All("All trades", null), Wins("Winners", 1), Losses("Losers", -1), BreakEven("Break-even", 0);
+
+    fun matches(trade: ReviewTrade): Boolean = sign == null || trade.pnl.signum() == sign
+}
 
 internal fun reviewTrades(
     trades: List<Trade>, quickTrades: List<LoggedTrade>, zone: ZoneId
@@ -28,14 +36,15 @@ internal fun reviewTrades(
     trades.forEach { trade ->
         if (trade.status == Status.Closed) {
             val closed = requireNotNull(trade.closed)
-            add(ReviewTrade(closed.atZone(zone).toLocalDate(), "BTC/USDT", trade.plan.direction, "5m",
-                requireNotNull(trade.pnl), "USDT", null, trade.notes))
+            add(ReviewTrade(trade.id, closed.atZone(zone).toLocalDate(), "BTC/USDT", trade.plan.direction,
+                trade.details?.timeframe ?: "5m", requireNotNull(trade.pnl), "USDT", trade.details?.strategy,
+                plannedTrade = trade))
         }
     }
     quickTrades.forEach { record ->
         val trade = record.trade
-        add(ReviewTrade(trade.closed.atZone(zone).toLocalDate(), trade.pair, trade.direction, record.timeframe,
-            trade.pnl, trade.quote, trade.reason, trade.feedback))
+        add(ReviewTrade(record.id, trade.closed.atZone(zone).toLocalDate(), trade.pair, trade.direction, record.timeframe,
+            trade.pnl, trade.quote, trade.reason, quickTrade = record))
     }
 }
 

@@ -1,13 +1,18 @@
 package journal
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withContext
 import java.time.LocalDate
 import java.time.ZoneId
@@ -15,6 +20,7 @@ import java.time.format.DateTimeFormatter
 
 private val weekDateFormat = DateTimeFormatter.ofPattern("MMM d, uuuu")
 private val dayFormat = DateTimeFormatter.ofPattern("EEE d")
+private val closeTimeFormat = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")
 
 @Composable
 internal fun WeeklyJournal(journal: Journal, ui: UiState) {
@@ -22,14 +28,16 @@ internal fun WeeklyJournal(journal: Journal, ui: UiState) {
     val currentWeek = LocalDate.now(zone).weekStart()
     var week by remember { mutableStateOf(currentWeek) }
     var selectedDay by remember(week) { mutableStateOf<LocalDate?>(null) }
+    var outcome by remember { mutableStateOf(ReviewOutcome.All) }
     val savedNotes = ui.weeklyReviews[week].orEmpty()
     val drafts = remember(ui.restoreCount) { mutableStateMapOf<LocalDate, String>() }
     val notes = drafts[week] ?: savedNotes
     val trades = remember(ui.trades, ui.quickTrades, zone) { reviewTrades(ui.trades, ui.quickTrades, zone) }
     val weekTrades = remember(trades, week) { trades.filter { it.day.weekStart() == week } }
     val tradesByDay = remember(weekTrades) { weekTrades.groupBy { it.day } }
-    val losses = weekTrades.filter { it.pnl.signum() < 0 }
-    val visibleLosses = losses.filter { selectedDay == null || it.day == selectedDay }
+    val losses = weekTrades.count(ReviewOutcome.Losses::matches)
+    val selectedTrades = selectedDay?.let { tradesByDay[it].orEmpty() } ?: weekTrades
+    val visibleTrades = selectedTrades.filter(outcome::matches)
 
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(14.dp)) {
         Text("Weekly Journal", style = MaterialTheme.typography.headlineSmall)
@@ -40,7 +48,7 @@ internal fun WeeklyJournal(journal: Journal, ui: UiState) {
         }
         Text("${week.format(weekDateFormat)} – ${week.plusDays(6).format(weekDateFormat)}",
             style = MaterialTheme.typography.titleMedium)
-        Text("${weekTrades.size} closed · ${losses.size} losing" +
+        Text("${weekTrades.size} closed · $losses losing" +
             weekTrades.pnlByQuote().entries.joinToString("") { (quote, pnl) -> " · ${pnl.display()} $quote" })
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             repeat(7) { offset ->
@@ -50,22 +58,23 @@ internal fun WeeklyJournal(journal: Journal, ui: UiState) {
                 }
             }
         }
-        Text(if (selectedDay == null) "Losing trades this week" else "Losing trades on ${selectedDay?.format(dayFormat)}",
+        Text(if (selectedDay == null) "Trades this week" else "Trades on ${selectedDay?.format(dayFormat)}",
             style = MaterialTheme.typography.titleLarge)
-        if (visibleLosses.isEmpty()) {
-            Text("No losing trades in this selection.")
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            ReviewOutcome.entries.forEach { filter ->
+                FilterChip(selected = outcome == filter, onClick = { outcome = filter }, label = { Text(filter.label) })
+            }
+        }
+        if (visibleTrades.isEmpty()) {
+            Text(if (selectedTrades.isEmpty()) "No closed trades in this selection." else "No trades match this outcome.")
         } else {
-            val byReason = visibleLosses.groupingBy { it.reason ?: "No recorded entry reason" }.eachCount()
-            byReason.entries.sortedByDescending { it.value }.forEach { (reason, count) -> Text("$reason · $count") }
-            visibleLosses.sortedByDescending { it.day }.forEach { trade ->
-                OutlinedCard(Modifier.fillMaxWidth()) {
-                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text("${trade.day.format(dayFormat)} · ${trade.pair} · ${trade.side.name}" +
-                            trade.timeframe?.let { " · $it" }.orEmpty(), fontWeight = FontWeight.SemiBold)
-                        Text("${trade.pnl.display()} ${trade.quote} · ${trade.reason ?: "No recorded entry reason"}",
-                            color = MaterialTheme.colorScheme.error)
-                        if (trade.feedback.isNotBlank()) Text(trade.feedback)
-                    }
+            if (outcome == ReviewOutcome.Losses) {
+                val byStrategy = visibleTrades.groupingBy { it.reason ?: "No recorded strategy" }.eachCount()
+                byStrategy.entries.sortedByDescending { it.value }.forEach { (strategy, count) -> Text("$strategy · $count") }
+            }
+            visibleTrades.sortedByDescending { it.day }.forEach { trade ->
+                key(week, selectedDay, ui.restoreCount, trade.quickTrade != null, trade.id) {
+                    WeeklyTradeCard(journal, trade, zone)
                 }
             }
         }
@@ -81,6 +90,80 @@ internal fun WeeklyJournal(journal: Journal, ui: UiState) {
                 drafts.remove(reviewedWeek)
             }
         }) { Text("Save review") }
+    }
+}
+
+@Composable
+private fun WeeklyTradeCard(journal: Journal, trade: ReviewTrade, zone: ZoneId) {
+    var expanded by remember { mutableStateOf(false) }
+    val toggleLabel = if (expanded) "Hide details" else "Show details"
+    OutlinedCard(Modifier.fillMaxWidth()) {
+        Row(Modifier.fillMaxWidth().clickable(role = Role.Button, onClickLabel = toggleLabel) { expanded = !expanded }
+            .padding(12.dp), horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text("${trade.day.format(dayFormat)} · ${trade.pair} · ${trade.side.name}" +
+                    trade.timeframe?.let { " · $it" }.orEmpty(), fontWeight = FontWeight.SemiBold)
+                val color = when (trade.pnl.signum()) {
+                    -1 -> MaterialTheme.colorScheme.error
+                    1 -> MaterialTheme.colorScheme.primary
+                    else -> MaterialTheme.colorScheme.onSurface
+                }
+                Text("${trade.pnl.tradeOutcome} · ${trade.pnl.display()} ${trade.quote}" +
+                    trade.reason?.let { " · $it" }.orEmpty(), color = color)
+            }
+            Text(toggleLabel, color = MaterialTheme.colorScheme.primary)
+        }
+        if (expanded) {
+            HorizontalDivider()
+            Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                trade.quickTrade?.let { record ->
+                    QuickTradeFacts(record)
+                    if (record.hasPicture) QuickTradeScreenshot(journal, record)
+                }
+                trade.plannedTrade?.let { PlannedTradeFacts(journal, it, zone) }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun QuickTradeScreenshot(journal: Journal, record: LoggedTrade) {
+    val attachment by produceState<Result<ImageBitmap?>?>(null, journal, record.id) {
+        value = try {
+            Result.success(loadTradePicture(journal, record))
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            Result.failure(failure)
+        }
+    }
+    val picture = attachment?.getOrNull()
+    when {
+        attachment == null -> Text("Loading trade screenshot…")
+        picture != null -> TradeScreenshot(picture)
+        else -> Text("The trade screenshot could not be opened.", color = MaterialTheme.colorScheme.error)
+    }
+}
+
+@Composable
+private fun PlannedTradeFacts(journal: Journal, trade: Trade, zone: ZoneId) {
+    val plan = trade.plan
+    trade.closed?.let { Text("Closed ${closeTimeFormat.format(it.atZone(zone))}") }
+    Text("Planned entry ${plan.entry.display()} · Stop ${plan.stop.display()}")
+    trade.averageEntry?.let { Text("Average entry ${it.display()} USDT") }
+    trade.averageExit?.let { Text("Average exit ${it.display()} USDT") }
+    trade.funding?.let { Text("Funding ${it.display()} USDT") }
+    trade.realizedR?.let { Text("Realized R ${it.display()}") }
+    Text("Quantity ${trade.entered.display()} BTC · Total fees ${trade.totalFees.display()} USDT")
+    PlannedTradeReviewDetails(journal, trade)
+    Text("Original plan", style = MaterialTheme.typography.titleMedium)
+    PlanLines(plan)
+    TradeFills(trade)
+    trade.deviations().forEach { Text(it, color = MaterialTheme.colorScheme.error) }
+    if (trade.notes.isNotBlank()) {
+        Text("Notes", style = MaterialTheme.typography.labelLarge)
+        Text(trade.notes)
     }
 }
 

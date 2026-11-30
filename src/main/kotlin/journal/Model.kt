@@ -185,20 +185,38 @@ data class Fill(val time: Instant, val kind: FillKind, val price: BigDecimal, va
     }
 }
 
+internal data class PlannedExecution(val entry: Fill, val exit: Fill, val funding: BigDecimal) {
+    init {
+        require(entry.kind == FillKind.Entry && exit.kind == FillKind.Exit && entry.quantity == exit.quantity) {
+            "Record a matching entry and exit quantity."
+        }
+        require(exit.time >= entry.time) { "The actual exit time must be on or after the entry time." }
+    }
+}
+
+data class PlannedTradeDetails(
+    val strategyId: Long, val strategy: String, val timeframeId: Long, val timeframe: String,
+    val feedback: String, val hasPicture: Boolean
+)
+
 data class Trade(
     val id: Long, val created: Instant, val status: Status, val plan: Plan, val notes: String,
-    val fills: List<Fill>, val closed: Instant?, val pnl: BigDecimal?, val funding: BigDecimal?
+    val fills: List<Fill>, val closed: Instant?, val pnl: BigDecimal?, val funding: BigDecimal?,
+    val details: PlannedTradeDetails? = null
 ) {
     val entered get() = fills.filter { it.kind == FillKind.Entry }.sumOf { it.quantity }
     val exited get() = fills.filter { it.kind == FillKind.Exit }.sumOf { it.quantity }
     val open get() = entered - exited
     val realizedR get() = pnl?.let { ratio(it, plan.risk) }
-    val averageExit: BigDecimal?
-        get() {
-            val exits = fills.filter { it.kind == FillKind.Exit }
-            if (exits.isEmpty()) return null
-            return exits.sumOf { it.price * it.quantity }.divide(exits.sumOf { it.quantity }, 12, RoundingMode.HALF_UP)
-        }
+    val averageEntry get() = averageFillPrice(FillKind.Entry)
+    val averageExit get() = averageFillPrice(FillKind.Exit)
+    val totalFees get() = fills.sumOf { it.fee }
+
+    private fun averageFillPrice(kind: FillKind): BigDecimal? {
+        val matching = fills.filter { it.kind == kind }
+        if (matching.isEmpty()) return null
+        return matching.sumOf { it.price * it.quantity }.divide(matching.sumOf { it.quantity }, 12, RoundingMode.HALF_UP)
+    }
 
     fun netPnl(signedFunding: BigDecimal): BigDecimal {
         require(entered > ZERO && open.signum() == 0) { "Exit the entire entered quantity before closing." }

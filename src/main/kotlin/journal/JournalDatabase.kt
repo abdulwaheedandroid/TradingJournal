@@ -24,7 +24,13 @@ internal const val REASON_ID_VERSION = 8
 internal const val TIMEFRAME_VERSION = 9
 internal const val WEEKLY_REVIEW_VERSION = 10
 internal const val SHARED_STRATEGY_VERSION = 11
-internal const val JOURNAL_VERSION = SHARED_STRATEGY_VERSION
+internal const val CANDLE_RULE_VERSION = 12
+internal const val RULE_PICTURE_VERSION = 13
+internal const val REQUIRED_RULE_VERSION = 14
+internal const val STRATEGY_NOTES_VERSION = 15
+internal const val PLANNED_TRADE_DETAILS_VERSION = 16
+internal const val TRADE_NUMBER_VERSION = 17
+internal const val JOURNAL_VERSION = TRADE_NUMBER_VERSION
 internal const val QUICK_TRADE_COLUMNS = "id,pair,direction,entry,stop,target,exit,quantity,fees,reason,closed,pnl,picture"
 internal const val PAIR_COLUMNS = "id,name,archived"
 
@@ -109,7 +115,8 @@ internal interface JournalDao {
 @Database(
     entities = [SettingsRow::class, TradeRow::class, FillRow::class, TransferRow::class,
         QuickTradeRow::class, TradingPairRow::class, TradingReasonRow::class, TradingTimeframeRow::class,
-        WeeklyReviewRow::class],
+        WeeklyReviewRow::class, StrategyRulePictureRow::class, RequiredRuleRow::class, PlannedTradeDetailsRow::class,
+        TradeNumberRow::class],
     version = JOURNAL_VERSION
 )
 internal abstract class JournalDatabase : RoomDatabase() {
@@ -154,7 +161,9 @@ internal data class QuickTradeRow(
 
 @Entity(tableName = "trading_reasons", indices = [Index(value = ["name"], unique = true)])
 internal data class TradingReasonRow(
-    @PrimaryKey val id: Long, val name: String, @ColumnInfo(defaultValue = "''") val rules: String
+    @PrimaryKey val id: Long, val name: String, @ColumnInfo(defaultValue = "''") val rules: String,
+    @ColumnInfo(name = "candle_patterns", defaultValue = "''") val candlePatterns: String,
+    @ColumnInfo(defaultValue = "''") val notes: String
 )
 
 @Entity(tableName = "trading_timeframes", indices = [Index(value = ["name"], unique = true)])
@@ -162,6 +171,120 @@ internal data class TradingTimeframeRow(@PrimaryKey val id: Long, val name: Stri
 
 @Entity(tableName = "weekly_reviews")
 internal data class WeeklyReviewRow(@PrimaryKey val monday: String, val notes: String)
+
+@Entity(
+    tableName = "strategy_rule_pictures",
+    primaryKeys = ["strategy_id", "rule_slot"],
+    foreignKeys = [ForeignKey(entity = TradingReasonRow::class, parentColumns = ["id"],
+        childColumns = ["strategy_id"], onDelete = ForeignKey.CASCADE)]
+)
+internal data class StrategyRulePictureRow(
+    @ColumnInfo(name = "strategy_id") val strategyId: Long,
+    @ColumnInfo(name = "rule_slot") val ruleSlot: Int,
+    val picture: ByteArray
+)
+
+@Entity(tableName = "required_strategy_rules")
+internal data class RequiredRuleRow(@PrimaryKey val position: Int, val rule: String, val picture: ByteArray?)
+
+@Entity(
+    tableName = "planned_trade_details",
+    foreignKeys = [
+        ForeignKey(entity = TradeRow::class, parentColumns = ["id"], childColumns = ["trade_id"]),
+        ForeignKey(entity = TradingReasonRow::class, parentColumns = ["id"], childColumns = ["strategy_id"]),
+        ForeignKey(entity = TradingTimeframeRow::class, parentColumns = ["id"], childColumns = ["timeframe_id"])
+    ],
+    indices = [Index(value = ["strategy_id"]), Index(value = ["timeframe_id"])]
+)
+internal data class PlannedTradeDetailsRow(
+    @PrimaryKey @ColumnInfo(name = "trade_id") val tradeId: Long,
+    @ColumnInfo(name = "strategy_id") val strategyId: Long,
+    @ColumnInfo(name = "timeframe_id") val timeframeId: Long,
+    val feedback: String,
+    val picture: ByteArray?
+)
+
+@Entity(
+    tableName = "trade_numbers",
+    foreignKeys = [
+        ForeignKey(entity = TradeRow::class, parentColumns = ["id"], childColumns = ["planned_id"]),
+        ForeignKey(entity = QuickTradeRow::class, parentColumns = ["id"], childColumns = ["quick_id"])
+    ],
+    indices = [Index(value = ["planned_id"], unique = true), Index(value = ["quick_id"], unique = true)]
+)
+internal data class TradeNumberRow(
+    @PrimaryKey val number: Long,
+    @ColumnInfo(name = "planned_id") val plannedId: Long?,
+    @ColumnInfo(name = "quick_id") val quickId: Long?
+)
+
+internal val addTradeNumbers = object : Migration(PLANNED_TRADE_DETAILS_VERSION, TRADE_NUMBER_VERSION) {
+    override fun migrate(connection: SQLiteConnection) {
+        connection.execSQL("""
+            CREATE TABLE trade_numbers (
+                number INTEGER PRIMARY KEY NOT NULL,
+                planned_id INTEGER REFERENCES trades(id),
+                quick_id INTEGER REFERENCES quick_trades(id)
+            )
+        """.trimIndent())
+        connection.execSQL("CREATE UNIQUE INDEX index_trade_numbers_planned_id ON trade_numbers(planned_id)")
+        connection.execSQL("CREATE UNIQUE INDEX index_trade_numbers_quick_id ON trade_numbers(quick_id)")
+        connection.execSQL(assignHistoricalTradeNumbers)
+    }
+}
+
+internal val assignHistoricalTradeNumbers = """
+    INSERT INTO main.trade_numbers(planned_id, quick_id)
+    SELECT planned_id, quick_id FROM (
+        SELECT id AS planned_id, NULL AS quick_id, coalesce(closed, created) AS trade_date, 0 AS kind, id FROM main.trades
+        UNION ALL
+        SELECT NULL, id, closed, 1, id FROM main.quick_trades
+    ) ORDER BY julianday(trade_date), kind, id
+""".trimIndent()
+
+internal val addPlannedTradeDetails = object : Migration(STRATEGY_NOTES_VERSION, PLANNED_TRADE_DETAILS_VERSION) {
+    override fun migrate(connection: SQLiteConnection) {
+        connection.execSQL("""
+            CREATE TABLE planned_trade_details (
+                trade_id INTEGER PRIMARY KEY NOT NULL REFERENCES trades(id),
+                strategy_id INTEGER NOT NULL REFERENCES trading_reasons(id),
+                timeframe_id INTEGER NOT NULL REFERENCES trading_timeframes(id),
+                feedback TEXT NOT NULL, picture BLOB
+            )
+        """.trimIndent())
+        connection.execSQL("CREATE INDEX index_planned_trade_details_strategy_id ON planned_trade_details(strategy_id)")
+        connection.execSQL("CREATE INDEX index_planned_trade_details_timeframe_id ON planned_trade_details(timeframe_id)")
+    }
+}
+
+internal val addRequiredStrategyRules = object : Migration(RULE_PICTURE_VERSION, REQUIRED_RULE_VERSION) {
+    override fun migrate(connection: SQLiteConnection) {
+        connection.execSQL("CREATE TABLE required_strategy_rules (position INTEGER PRIMARY KEY NOT NULL, rule TEXT NOT NULL, picture BLOB)")
+    }
+}
+
+internal val addStrategyNotes = object : Migration(REQUIRED_RULE_VERSION, STRATEGY_NOTES_VERSION) {
+    override fun migrate(connection: SQLiteConnection) {
+        connection.execSQL("ALTER TABLE trading_reasons ADD COLUMN notes TEXT NOT NULL DEFAULT ''")
+    }
+}
+
+internal val addStrategyRulePictures = object : Migration(CANDLE_RULE_VERSION, RULE_PICTURE_VERSION) {
+    override fun migrate(connection: SQLiteConnection) {
+        connection.execSQL("""
+            CREATE TABLE strategy_rule_pictures (
+                strategy_id INTEGER NOT NULL REFERENCES trading_reasons(id) ON DELETE CASCADE,
+                rule_slot INTEGER NOT NULL, picture BLOB NOT NULL, PRIMARY KEY(strategy_id,rule_slot)
+            )
+        """.trimIndent())
+    }
+}
+
+internal val addCandleRules = object : Migration(SHARED_STRATEGY_VERSION, CANDLE_RULE_VERSION) {
+    override fun migrate(connection: SQLiteConnection) {
+        connection.execSQL("ALTER TABLE trading_reasons ADD COLUMN candle_patterns TEXT NOT NULL DEFAULT ''")
+    }
+}
 
 internal val addSharedStrategies = object : Migration(WEEKLY_REVIEW_VERSION, SHARED_STRATEGY_VERSION) {
     override fun migrate(connection: SQLiteConnection) {

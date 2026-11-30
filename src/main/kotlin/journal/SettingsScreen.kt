@@ -167,8 +167,8 @@ private fun DatabaseSettings(journal: Journal, ui: UiState) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("Back up your journal", style = MaterialTheme.typography.titleMedium)
             Text("Save a copy of your trades, settings, trading pairs, timeframes, strategies, and pictures.")
-            OutlinedButton(modifier = Modifier.align(Alignment.Start), onClick = {
-                ui.action {
+            OutlinedButton(modifier = Modifier.align(Alignment.Start), enabled = !ui.busy, onClick = {
+                ui.action(showProgress = false) {
                     chooseFile("Save database backup", "TradingJournal-Backup.sqlite3")?.let {
                         withContext(journalIo) { journal.backup(it) }
                         ui.feedback = "Database backup saved."
@@ -181,8 +181,8 @@ private fun DatabaseSettings(journal: Journal, ui: UiState) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("Restore a backup", style = MaterialTheme.typography.titleMedium)
             Text("Restore replaces the current journal with the contents of the backup.")
-            OutlinedButton(modifier = Modifier.align(Alignment.Start), onClick = {
-                ui.action {
+            OutlinedButton(modifier = Modifier.align(Alignment.Start), enabled = !ui.busy, onClick = {
+                ui.action(showProgress = false) {
                     chooseFile("Choose database backup")?.let {
                         withContext(journalIo) { journal.validateBackup(it) }
                         ui.backupToRestore = it

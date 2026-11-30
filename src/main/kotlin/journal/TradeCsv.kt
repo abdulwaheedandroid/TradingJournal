@@ -17,18 +17,24 @@ internal fun writeTradeCsv(target: Path, trades: List<Trade>, quickTrades: List<
             "Estimated reward USDT", "Estimated margin USDT", "Reward per unit risk", "Closed UTC",
             "Net P&L USDT", "Funding USDT", "Realized R", "Notes", "Deviations", "Fills (UTC/type/price/BTC/fee)",
             "Workflow", "Pair", "Actual exit", "Quick quantity", "Quick fees", "Quick net P&L", "Quote currency",
-            "Picture attached", "Outcome", "Trade feedback")
+            "Picture attached", "Outcome", "Trade feedback", "Trading strategy", "Actual entry",
+            "Actual quantity", "Actual fees")
         for (trade in trades) {
             val p = trade.plan
-            row(trade.id, trade.created, trade.status, "Bitget", "BTCUSDT USDT-M", "5m", p.direction,
+            val details = trade.details
+            row(trade.id, trade.created, trade.status, "Bitget", "BTCUSDT USDT-M",
+                spreadsheetText(details?.timeframe ?: "5m"), p.direction,
                 p.assumptions[Setting.Equity].display(), p.entry.display(), p.stop.display(),
                 p.target.display(), p.minimumTarget.display(), p.quantity.display(), p.budget.display(),
                 p.risk.display(), p.reward.display(), p.margin.display(), p.rewardMultiple.display(),
                 trade.closed, trade.pnl?.display(), trade.funding?.display(), trade.realizedR?.display(),
                 spreadsheetText(trade.notes), trade.deviations().joinToString("\n"), trade.fills.joinToString("\n") {
                     "${it.time} / ${it.kind} / ${it.price.display()} / ${it.quantity.display()} / ${it.fee.display()}"
-                }, "Planned", "BTC/USDT", trade.averageExit?.display(), null, null, null, "USDT", false,
-                trade.pnl?.tradeOutcome, null)
+                }, "Planned", "BTC/USDT", trade.averageExit?.display(), null, null, null, "USDT",
+                details?.hasPicture ?: false, trade.pnl?.tradeOutcome, details?.feedback?.let(::spreadsheetText),
+                details?.strategy?.let(::spreadsheetText), trade.averageEntry?.display(),
+                trade.entered.takeIf { trade.fills.isNotEmpty() }?.display(),
+                trade.totalFees.takeIf { trade.fills.isNotEmpty() }?.display())
         }
         for (record in quickTrades) {
             val (id, trade, hasPicture) = record
@@ -37,7 +43,8 @@ internal fun writeTradeCsv(target: Path, trades: List<Trade>, quickTrades: List<
                 null, null, null, trade.closed, null, null, null,
                 spreadsheetText(trade.reason), null, null, "Quick entry", trade.pair, trade.exit.display(),
                 trade.quantity.display(), trade.fees.display(), trade.pnl.display(), trade.quote, hasPicture,
-                trade.pnl.tradeOutcome, spreadsheetText(trade.feedback))
+                trade.pnl.tradeOutcome, spreadsheetText(trade.feedback), spreadsheetText(trade.reason),
+                trade.entry.display(), trade.quantity.display(), trade.fees.display())
         }
     }
 }

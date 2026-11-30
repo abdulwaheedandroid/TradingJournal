@@ -1,11 +1,17 @@
 package journal
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
+import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -13,6 +19,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Window
@@ -20,8 +27,11 @@ import androidx.compose.ui.window.application
 import androidx.compose.ui.window.rememberWindowState
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import java.awt.Dimension
+import java.awt.EventQueue
+import java.awt.KeyboardFocusManager
 import java.io.File
 import java.math.BigDecimal
 import java.nio.file.Path
@@ -31,8 +41,9 @@ import java.time.LocalDateTime
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import javax.swing.JFileChooser
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
-private const val MARKET = "Bitget  /  BTCUSDT USDT-M futures  /  5 minutes"
 private val zone = ZoneId.systemDefault()
 private val dateTime = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss").withZone(zone)
 
@@ -103,19 +114,17 @@ private fun JournalApp(journal: Journal) {
     }
     Column(Modifier.fillMaxSize()) {
         Surface(color = MaterialTheme.colorScheme.surface) {
-            Column(Modifier.fillMaxWidth().padding(horizontal = 28.dp, vertical = 20.dp)) {
-                Text("Trading Journal", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
-                Text(MARKET, color = MaterialTheme.colorScheme.secondary)
-            }
+            Text("Trading Journal", Modifier.fillMaxWidth().padding(horizontal = 28.dp, vertical = 12.dp),
+                style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
         }
-        Row(Modifier.fillMaxWidth().padding(horizontal = 28.dp, vertical = 10.dp),
+        Row(Modifier.fillMaxWidth().selectableGroup().padding(horizontal = 28.dp, vertical = 10.dp),
             horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             for (screen in Screen.entries) {
-                FilterChip(selected = ui.screen == screen, label = { Text(screen.label) }, onClick = {
+                JournalTab(screen.label, selected = ui.screen == screen) {
                     ui.screen = screen
                     ui.feedback = null
                     ui.selected = null
-                })
+                }
             }
         }
         ui.feedback?.let {
@@ -133,7 +142,7 @@ private fun JournalApp(journal: Journal) {
         }
     }
 
-    if (ui.busy) {
+    if (ui.showProgress) {
         AlertDialog(
             onDismissRequest = {},
             title = { Text("Working…") },
@@ -166,6 +175,36 @@ private fun JournalApp(journal: Journal) {
 }
 
 @Composable
+private fun JournalTab(label: String, selected: Boolean, onClick: () -> Unit) {
+    val interactions = remember { MutableInteractionSource() }
+    val hovered by interactions.collectIsHoveredAsState()
+    val focused by interactions.collectIsFocusedAsState()
+    val colors = MaterialTheme.colorScheme
+    Surface(
+        shape = MaterialTheme.shapes.small,
+        color = when {
+            selected -> colors.primaryContainer
+            hovered -> colors.surfaceVariant
+            else -> colors.background
+        },
+        contentColor = if (selected) colors.onPrimaryContainer else colors.onSurface,
+        border = BorderStroke(1.dp, when {
+            focused -> colors.primary
+            selected -> colors.primaryContainer
+            else -> colors.outlineVariant
+        })
+    ) {
+        Box(
+            Modifier.selectable(selected, interactions, indication = null, role = Role.Tab, onClick = onClick)
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(label, style = MaterialTheme.typography.labelLarge)
+        }
+    }
+}
+
+@Composable
 private fun Heading(value: String) {
     Text(value, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
 }
@@ -190,17 +229,41 @@ internal fun DropdownButton(text: String, expanded: Boolean, onClick: () -> Unit
 
 @Composable
 internal fun <T> Choice(
-    label: String, value: T, options: List<T>, display: (T) -> String = { it.toString() }, onChange: (T) -> Unit
+    label: String, value: T, options: List<T>, display: (T) -> String = { it.toString() },
+    menuTrailing: (@Composable (T) -> Unit)? = null, separateItems: Boolean = false,
+    searchLabel: String? = null, onChange: (T) -> Unit
 ) {
     var expanded by remember { mutableStateOf(false) }
+    var search by remember { mutableStateOf("") }
     Box {
-        DropdownButton("$label · ${display(value)}", expanded) { expanded = !expanded }
+        DropdownButton("$label · ${display(value)}", expanded) {
+            if (!expanded) search = ""
+            expanded = !expanded
+        }
         DropdownMenu(expanded, onDismissRequest = { expanded = false }) {
-            options.forEach { item ->
-                DropdownMenuItem(text = { Text(display(item)) }, onClick = {
-                    onChange(item)
-                    expanded = false
-                })
+            if (searchLabel != null) {
+                Field(searchLabel, search, { search = it }, Modifier.width(280.dp).padding(8.dp))
+            }
+            val matches = if (search.isBlank()) options else options.filter {
+                display(it).contains(search.trim(), ignoreCase = true)
+            }
+            val listModifier = if (searchLabel == null) Modifier else
+                Modifier.width(280.dp).heightIn(max = 300.dp).verticalScroll(rememberScrollState())
+            Column(listModifier) {
+                if (matches.isEmpty() && search.isNotBlank()) {
+                    Text("No matching strategies", Modifier.padding(12.dp), style = MaterialTheme.typography.bodyMedium)
+                }
+                matches.forEachIndexed { index, item ->
+                    if (separateItems && index > 0) HorizontalDivider()
+                    DropdownMenuItem(
+                        text = { Text(display(item)) },
+                        trailingIcon = if (menuTrailing == null) null else { { menuTrailing(item) } },
+                        onClick = {
+                            onChange(item)
+                            expanded = false
+                        }
+                    )
+                }
             }
         }
     }
@@ -210,23 +273,39 @@ internal fun <T> Choice(
 private fun Dashboard(journal: Journal, ui: UiState) {
     var transfer by remember { mutableStateOf("") }
     var timestamp by remember { mutableStateOf("") }
+    var filter by remember(ui.restoreCount) { mutableStateOf(DashboardTradeFilter()) }
+    val rows = remember(ui.trades, ui.quickTrades, ui.pairs) { dashboardRows(ui) }
+    val visibleTrades = remember(rows, filter) { rows.filter { filter.matches(it.pairId, it.strategyId) } }
+    val outcomes = remember(visibleTrades) { dashboardOutcomes(visibleTrades.mapNotNull { it.pnl }) }
+    val series = remember(ui.equity, ui.equityEvents, filter) {
+        if (filter.active) equitySeries(ui.equity.firstOrNull()?.equity, ui.equityEvents, filter) else ui.equity
+    }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(16.dp)) {
         Heading("Dashboard")
-        DashboardTrades(journal, ui)
-        if (ui.equity.isEmpty()) {
+        DashboardTradeControls(journal, ui, filter) { filter = it }
+        DashboardWinRate(outcomes)
+        if (series.isEmpty()) {
             Text("Save your futures account equity in Settings to start the realized equity graph.")
             Button(onClick = { ui.screen = Screen.Settings }) { Text("Open Settings") }
         } else {
-            val latest = ui.equity.last()
+            val latest = series.last()
+            if (filter.active) {
+                Text("Charts show matching closed USDT trades. Equity also includes your opening balance and all transfers.",
+                    style = MaterialTheme.typography.bodySmall)
+            }
             Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                SeriesCard("Realized equity", latest.equity, ui.equity.map { it.equity },
+                SeriesCard(if (filter.active) "Filtered realized equity" else "Realized equity", latest.equity, series.map { it.equity },
                     MaterialTheme.colorScheme.primary, Modifier.weight(1f))
-                SeriesCard("Cumulative net trading P&L", latest.tradingPnl, ui.equity.map { it.tradingPnl },
+                SeriesCard("Cumulative net trading P&L", latest.tradingPnl, series.map { it.tradingPnl },
                     MaterialTheme.colorScheme.secondary, Modifier.weight(1f))
             }
             Text(latest.time?.let { "Opening balance  →  ${dateTime.format(it)}" } ?: "Opening balance",
                 style = MaterialTheme.typography.bodySmall)
+        }
+        HorizontalDivider()
+        DashboardTrades(ui, visibleTrades, hasTrades = rows.isNotEmpty())
+        if (series.isNotEmpty()) {
             HorizontalDivider()
             Text("Record a deposit or withdrawal", style = MaterialTheme.typography.titleMedium)
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -243,6 +322,23 @@ private fun Dashboard(journal: Journal, ui: UiState) {
                     }
                 }) { Text("Record transfer") }
             }
+        }
+    }
+}
+
+@Composable
+private fun DashboardWinRate(outcomes: DashboardOutcomes) {
+    OutlinedCard(Modifier.fillMaxWidth()) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+            horizontalArrangement = Arrangement.spacedBy(16.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text("Win rate", style = MaterialTheme.typography.titleMedium)
+            Text(outcomes.winRate?.let { "${it.display()}%" } ?: "—",
+                style = MaterialTheme.typography.headlineSmall, color = MaterialTheme.colorScheme.primary)
+            Text(
+                if (outcomes.closed == 0) "No closed trades in this selection"
+                else "${outcomes.wins} wins · ${outcomes.losses} losses · ${outcomes.breakEven} break-even",
+                style = MaterialTheme.typography.bodyMedium
+            )
         }
     }
 }
@@ -339,8 +435,7 @@ private fun Calculator(journal: Journal, ui: UiState) {
                                     journal.savePlan(plan.direction, plan.entry, plan.stop, customTarget, planNotes)
                                 }
                                 ui.refresh()
-                                ui.selected = id
-                                ui.screen = Screen.History
+                                ui.openTrade(TradeKey(TradeWorkflow.Planned, id))
                             }
                         }
                     }) { Text("Save plan") }
@@ -369,7 +464,7 @@ private fun Calculator(journal: Journal, ui: UiState) {
 }
 
 @Composable
-private fun PlanLines(plan: Plan, showTargetEstimate: Boolean = true) {
+internal fun PlanLines(plan: Plan, showTargetEstimate: Boolean = true) {
     val values = buildList {
         add("Position size" to "${plan.quantity.display()} BTC")
         add("1% risk budget" to "${plan.budget.display()} USDT")
@@ -395,56 +490,121 @@ private fun PlanLines(plan: Plan, showTargetEstimate: Boolean = true) {
 
 @Composable
 private fun History(journal: Journal, ui: UiState) {
-    var from by remember { mutableStateOf("") }
-    var through by remember { mutableStateOf("") }
-    var direction by remember { mutableStateOf("All") }
-    var status by remember { mutableStateOf("All") }
-    val selected = ui.trades.firstOrNull { it.id == ui.selected }
-    if (selected != null) {
-        key(selected.id) { Detail(journal, ui, selected) }
-        return
+    val today = LocalDate.now(zone)
+    val weekStart = today.minusDays(6)
+    var from by remember { mutableStateOf<LocalDate?>(weekStart) }
+    var through by remember { mutableStateOf<LocalDate?>(today) }
+    var direction by remember { mutableStateOf<Direction?>(null) }
+    var status by remember { mutableStateOf<Status?>(null) }
+    val selection = ui.selected
+    if (selection != null) {
+        when (selection.workflow) {
+            TradeWorkflow.Planned -> ui.trades.firstOrNull { it.id == selection.id }?.let {
+                key(selection) { Detail(journal, ui, it) }
+                return
+            }
+            TradeWorkflow.Quick -> ui.quickTrades.firstOrNull { it.id == selection.id }?.let {
+                key(selection) { QuickTradeHistoryDetail(journal, ui, it) }
+                return
+            }
+        }
     }
-    val start = runCatching { LocalDate.parse(from.trim()) }.getOrNull()
-    val end = runCatching { LocalDate.parse(through.trim()) }.getOrNull()
-    val datesValid = (from.isBlank() || start != null) && (through.isBlank() || end != null) &&
-        (start == null || end == null || start <= end)
-    val filtered = if (datesValid) ui.trades.filter {
-        val date = it.created.atZone(zone).toLocalDate()
-        (direction == "All" || direction == it.plan.direction.name) &&
-            (status == "All" || status == it.status.name) &&
-            (start == null || date >= start) && (end == null || date <= end)
-    } else emptyList()
+    val filtered = remember(ui.trades, ui.quickTrades, from, through, direction, status) {
+        tradeHistory(ui.trades, ui.quickTrades, zone, from, through, direction, status)
+    }
+    val start = from
+    val end = through
+    val datesValid = start == null || end == null || start <= end
+    val rangeLabel = when {
+        start == weekStart && end == today -> "Last 7 days"
+        start == null && end == null -> "All dates"
+        else -> "Custom date range"
+    }
     Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             Heading("Trade History")
-            OutlinedButton(onClick = { ui.action {
-                chooseFile("Export trade history", "Trade-History.csv")?.let {
-                    withContext(journalIo) { journal.export(it) }
+            OutlinedButton(enabled = !ui.busy && datesValid, onClick = { ui.action(showProgress = false) {
+                chooseFile("Export trade history", tradeHistoryFilename(start, end))?.let {
+                    withContext(journalIo) { journal.export(it, start, end, zone) }
                     ui.feedback = "Trade history exported."
                 }
             } }) { Text("Export CSV") }
         }
         Row(horizontalArrangement = Arrangement.spacedBy(9.dp), verticalAlignment = Alignment.CenterVertically) {
-            Field("From date (YYYY-MM-DD)", from, { from = it }, Modifier.weight(1f))
-            Field("Through date (YYYY-MM-DD)", through, { through = it }, Modifier.weight(1f))
-            Choice("Direction", direction, listOf("All") + Direction.entries.map { it.name }) { direction = it }
-            Choice("Status", status, listOf("All") + Status.entries.map { it.name }) { status = it }
+            HistoryDatePicker("From", from) { from = it }
+            HistoryDatePicker("To", through) { through = it }
+            Choice("Direction", direction, listOf(null) + Direction.entries, display = { it?.name ?: "All" }) { direction = it }
+            Choice("Status", status, listOf(null) + Status.entries, display = { it?.name ?: "All" }) { status = it }
         }
-        if (!datesValid) Text("Enter valid YYYY-MM-DD dates in chronological order.",
-            color = MaterialTheme.colorScheme.error)
-        if (datesValid && filtered.isEmpty()) Text("No trades match these filters.")
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            when {
+                !datesValid -> Text("Choose a From date on or before the To date.", color = MaterialTheme.colorScheme.error)
+                else -> Text("$rangeLabel · " + when (filtered.size) {
+                    0 -> "No matching trades"
+                    1 -> "1 matching trade"
+                    else -> "${filtered.size} matching trades"
+                })
+            }
+            if (start != null || end != null || direction != null || status != null) {
+                TextButton(onClick = {
+                    from = null
+                    through = null
+                    direction = null
+                    status = null
+                }) { Text("Clear filters") }
+            }
+        }
         if (filtered.isNotEmpty()) {
-            HistoryRow(listOf("Created (local)", "Direction", "Status", "Entry", "BTC", "Net P&L (USDT)"))
+            HistoryRow(listOf("Trade date (local)", "Trade", "Pair", "Direction", "Status", "Entry", "Quantity", "Net P&L"))
             HorizontalDivider()
         }
         LazyColumn(Modifier.fillMaxWidth().weight(1f)) {
-            items(filtered, key = { it.id }) { trade ->
-                Card(Modifier.fillMaxWidth().padding(bottom = 6.dp).clickable { ui.selected = trade.id },
+            items(filtered, key = { "${it.key.workflow}:${it.id}" }) { trade ->
+                Card(Modifier.fillMaxWidth().padding(bottom = 6.dp).clickable { ui.openTrade(trade.key) },
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
-                    HistoryRow(listOf(dateTime.format(trade.created), trade.plan.direction.name, trade.status.name,
-                        trade.plan.entry.display(), trade.plan.quantity.display(), trade.pnl?.display() ?: "—"))
+                    HistoryRow(listOf(dateTime.format(trade.time), ui.tradeNumber(trade.key)?.let { "#$it" } ?: "—",
+                        trade.pair, trade.direction.name,
+                        trade.pnl?.tradeOutcome ?: trade.status.name,
+                        trade.entry.display(), trade.quantity.display(), trade.pnl?.let { "${it.display()} ${trade.quote}" } ?: "—"))
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun QuickTradeHistoryDetail(journal: Journal, ui: UiState, record: LoggedTrade) {
+    val trade = record.trade
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        BackToTradeHistory(ui)
+        Heading("${tradeTitle(ui, TradeKey(TradeWorkflow.Quick, record.id))} · ${trade.pair} · ${trade.direction} · ${trade.pnl.tradeOutcome}")
+        OutlinedCard(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Trade details", style = MaterialTheme.typography.titleMedium)
+                QuickTradeFacts(record)
+                if (record.hasPicture) QuickTradeScreenshot(journal, record)
+            }
+        }
+    }
+}
+
+private fun tradeTitle(ui: UiState, key: TradeKey): String = ui.tradeNumber(key)?.let { "Trade #$it" } ?: "Trade"
+
+@Composable
+private fun BackToTradeHistory(ui: UiState) {
+    TextButton(onClick = { ui.selected = null; ui.feedback = null }) { Text("‹ Trade History") }
+}
+
+@Composable
+internal fun TradeFills(trade: Trade) {
+    Text("Fills · ${trade.open.display()} BTC open", style = MaterialTheme.typography.titleMedium)
+    if (trade.fills.isEmpty()) Text("No fills recorded.")
+    else {
+        HistoryRow(listOf("Time (local)", "Type", "Price (USDT)", "Quantity (BTC)", "Fee (USDT)"))
+        trade.fills.forEach { fill ->
+            HistoryRow(listOf(dateTime.format(fill.time), fill.kind.name, fill.price.display(),
+                fill.quantity.display(), fill.fee.display()))
         }
     }
 }
@@ -473,14 +633,15 @@ private fun Detail(journal: Journal, ui: UiState, trade: Trade) {
     var cancel by remember { mutableStateOf(false) }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        TextButton(onClick = { ui.selected = null; ui.feedback = null }) { Text("‹ Trade History") }
-        Heading("Trade #${trade.id} · ${plan.direction} · ${trade.status}")
+        BackToTradeHistory(ui)
+        Heading("${tradeTitle(ui, TradeKey(TradeWorkflow.Planned, trade.id))} · BTC/USDT · ${plan.direction} · ${trade.pnl?.tradeOutcome ?: trade.status}")
         Text("Created ${dateTime.format(trade.created)}   ·   Entry ${plan.entry.display()}   ·   Stop ${plan.stop.display()}")
         trade.pnl?.let { pnl ->
             Text("Net P&L  ${pnl.display()} USDT   ·   ${trade.realizedR?.display()} R   ·   Funding  ${trade.funding?.display()} USDT",
                 fontWeight = FontWeight.SemiBold)
             Text("Final exit  ${trade.closed?.let(dateTime::format)}")
         }
+        PlannedTradeJournal(journal, ui, trade)
         for (flag in trade.deviations()) Text(flag, color = MaterialTheme.colorScheme.error)
         Row(horizontalArrangement = Arrangement.spacedBy(24.dp)) {
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
@@ -496,15 +657,7 @@ private fun Detail(journal: Journal, ui: UiState, trade: Trade) {
             }
         }
         HorizontalDivider()
-        Text("Fills · ${trade.open.display()} BTC open", style = MaterialTheme.typography.titleMedium)
-        if (trade.fills.isEmpty()) Text("No fills recorded.")
-        else {
-            HistoryRow(listOf("Time (local)", "Type", "Price (USDT)", "Quantity (BTC)", "Fee (USDT)"))
-            trade.fills.forEach { fill ->
-                HistoryRow(listOf(dateTime.format(fill.time), fill.kind.name, fill.price.display(),
-                    fill.quantity.display(), fill.fee.display()))
-            }
-        }
+        TradeFills(trade)
         if (trade.status == Status.Planned || trade.status == Status.Open) {
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
                 Choice("Fill type", kind, FillKind.entries) { kind = it }
@@ -560,15 +713,30 @@ private fun Detail(journal: Journal, ui: UiState, trade: Trade) {
         dismissButton = { TextButton(onClick = { cancel = false }) { Text("Keep plan") } })
 }
 
-internal fun chooseFile(title: String, suggested: String? = null): Path? {
+internal suspend fun chooseFile(title: String, suggested: String? = null): Path? =
+    suspendCancellableCoroutine { continuation ->
+        // A Swing modal dialog pumps AWT events. Open it after Compose finishes dispatching the click.
+        EventQueue.invokeLater {
+            if (continuation.isActive) {
+                try {
+                    continuation.resume(showFileChooser(title, suggested))
+                } catch (failure: Exception) {
+                    continuation.resumeWithException(failure)
+                }
+            }
+        }
+    }
+
+private fun showFileChooser(title: String, suggested: String?): Path? {
+    val owner = KeyboardFocusManager.getCurrentKeyboardFocusManager().activeWindow
     val chooser = JFileChooser().apply {
         dialogTitle = title
         if (suggested != null) selectedFile = File(suggested)
     }
-    val result = if (suggested != null) chooser.showSaveDialog(null) else chooser.showOpenDialog(null)
+    val result = if (suggested != null) chooser.showSaveDialog(owner) else chooser.showOpenDialog(owner)
     if (result != JFileChooser.APPROVE_OPTION) return null
     if (suggested != null && chooser.selectedFile.exists()) {
-        val replace = javax.swing.JOptionPane.showConfirmDialog(chooser,
+        val replace = javax.swing.JOptionPane.showConfirmDialog(owner,
             "Replace ${chooser.selectedFile.name}?", title, javax.swing.JOptionPane.YES_NO_OPTION)
         if (replace != javax.swing.JOptionPane.YES_OPTION) return null
     }
