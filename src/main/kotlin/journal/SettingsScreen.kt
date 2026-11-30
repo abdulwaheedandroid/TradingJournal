@@ -59,7 +59,7 @@ internal fun SettingsScreen(journal: Journal, ui: UiState) {
                     Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()),
                         verticalArrangement = Arrangement.spacedBy(14.dp)) {
                         when (section) {
-                            SettingsSection.Calculator -> CalculatorSettings(fields)
+                            SettingsSection.Calculator -> CalculatorSettings(fields, ui.settings != null)
                             SettingsSection.Pairs -> TradingPairSettings(journal, ui)
                             SettingsSection.Timeframes -> TradingTimeframeSettings(journal, ui)
                             SettingsSection.Reasons -> TradingReasonSettings(journal, ui)
@@ -82,10 +82,11 @@ internal fun SettingsScreen(journal: Journal, ui: UiState) {
 }
 
 @Composable
-private fun CalculatorSettings(fields: MutableMap<Setting, String>) {
+private fun CalculatorSettings(fields: MutableMap<Setting, String>, hasOpeningBalance: Boolean) {
     Text("Calculator", style = MaterialTheme.typography.titleLarge)
-    SettingsFields("Account and leverage", fields, Setting.Equity, Setting.Leverage,
-        description = "First saved equity starts the chart. New plans assume all current equity is available for margin.")
+    val accountFields = if (hasOpeningBalance) arrayOf(Setting.Leverage) else arrayOf(Setting.Equity, Setting.Leverage)
+    SettingsFields("Account and leverage", fields, *accountFields,
+        description = "New plans use the recorded USDT balance, including closed trades and transfers.")
     OutlinedCard(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("Bitget contract defaults", style = MaterialTheme.typography.titleMedium)
@@ -133,7 +134,7 @@ private fun SettingsFields(
 }
 
 private val calculatorHelp = mapOf(
-    Setting.Equity to "Current equity in your futures account. The calculator allocates up to 1% to estimated loss and uses the full equity for the margin check. The first saved equity anchors the dashboard.",
+    Setting.Equity to "Enter your futures account equity to set the opening journal balance.",
     Setting.Leverage to "The leverage you plan to use on Bitget. It changes the margin estimate. The risk budget stays at 1% of equity.",
     Setting.Step to "Allowed BTC quantity increment. The calculator rounds your size down to a multiple of this step.",
     Setting.Minimum to "Minimum BTC quantity Bitget reports for this contract.",

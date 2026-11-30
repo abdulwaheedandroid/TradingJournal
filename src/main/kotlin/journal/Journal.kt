@@ -86,7 +86,9 @@ class Journal(private val path: Path, private val clock: Clock = Clock.systemUTC
         direction: Direction, entry: BigDecimal, stop: BigDecimal, target: BigDecimal?, notes: String
     ): Long = write { db ->
         val settings = requireNotNull(settings(db)) { "Save your calculator settings first." }
-        val plan = calculate(settings.forNewPlan(), direction, entry, stop, target)
+        val balance = equity(db, settings).last().equity
+        require(balance.signum() > 0) { "Recorded USDT balance must be positive to size a trade." }
+        val plan = calculate(settings.forNewPlan(balance), direction, entry, stop, target)
         db.exec("""
             INSERT INTO trades(created,status,direction,entry,stop,target,minimum_target,quantity,budget,
                 risk,reward,margin,entry_fee,stop_fee,target_fee,assumptions,notes)

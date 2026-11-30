@@ -284,12 +284,19 @@ private fun Calculator(journal: Journal, ui: UiState) {
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(14.dp)) {
         Heading("Trade Calculator")
-        val settings = remember(ui.settings) { ui.settings?.forNewPlan() }
-        if (settings == null) {
+        val savedSettings = ui.settings
+        val balance = ui.equity.lastOrNull()?.equity
+        if (savedSettings == null || balance == null) {
             Text("Save your futures equity and leverage in Settings before calculating a trade.")
             Button(onClick = { ui.screen = Screen.Settings }) { Text("Open Settings") }
             return@Column
         }
+        Text("Sizing equity  ${balance.display()} USDT  ·  Fixed risk budget  1%")
+        if (balance.signum() <= 0) {
+            Text("Recorded USDT balance must be positive to size a trade.", color = MaterialTheme.colorScheme.error)
+            return@Column
+        }
+        val settings = remember(savedSettings, balance) { savedSettings.forNewPlan(balance) }
         val sizing = remember(settings, direction, entry, stop) {
             if (entry.isBlank() || stop.isBlank()) null else runCatching {
                 calculate(settings, direction, decimal(entry, "entry price"), decimal(stop, "stop-loss price"))
@@ -305,7 +312,6 @@ private fun Calculator(journal: Journal, ui: UiState) {
         }
         val plan = targetEstimate?.getOrNull()
         val targetError = targetEstimate?.exceptionOrNull()?.message
-        Text("Sizing equity  ${settings[Setting.Equity].display()} USDT  ·  Fixed risk budget  1%")
         Row(horizontalArrangement = Arrangement.spacedBy(20.dp)) {
             Card(Modifier.weight(1f), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
                 Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {

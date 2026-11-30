@@ -167,6 +167,17 @@ class JournalTest {
         assertAmount("2500", snapshot.settings?.get(Setting.Equity))
         assertAmount("1049.95", snapshot.equity.last().equity)
         assertAmount("9.95", snapshot.equity.last().tradingPnl)
+        val nextId = persisted.savePlan(Direction.Long, d("60000"), d("59700"), null, "Next plan")
+        val nextPlan = persisted.trades().single { it.id == nextId }.plan
+        assertAmount("1049.95", nextPlan.assumptions[Setting.Equity])
+        assertAmount("1049.95", nextPlan.assumptions[Setting.Available])
+        assertAmount("10.4995", nextPlan.budget)
+        assertEquals(plan, persisted.trades().single { it.id == id }.plan)
+
+        persisted.transfer(d("-1049.95"))
+        assertFailsWith<IllegalArgumentException> {
+            persisted.savePlan(Direction.Long, d("60000"), d("59700"), null, "No available balance")
+        }
     }
 
     @Test
@@ -319,6 +330,10 @@ class JournalTest {
         val updatedTrade = restoredEdits.snapshot().quickTrades.single { it.id == savedWithOldLabel }
         assertEquals(reason.id, updatedTrade.reasonId)
         assertEquals("Resistance breakout", updatedTrade.trade.reason)
+        val nextId = restoredEdits.savePlan(Direction.Long, d("60000"), d("59700"), null, "After quick trades")
+        val nextPlan = restoredEdits.trades().single { it.id == nextId }.plan
+        assertAmount("1038.75", nextPlan.assumptions[Setting.Equity])
+        assertAmount("10.3875", nextPlan.budget)
     }
 
     @Test

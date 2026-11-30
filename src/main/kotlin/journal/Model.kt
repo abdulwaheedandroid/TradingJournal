@@ -69,8 +69,8 @@ data class Settings(private val amounts: Map<Setting, BigDecimal>) {
 
     operator fun get(key: Setting): BigDecimal = amounts.getValue(key)
 
-    internal fun forNewPlan(): Settings =
-        Settings(amounts + bitgetContractLimits + (Setting.Available to get(Setting.Equity)))
+    internal fun forNewPlan(equity: BigDecimal = get(Setting.Equity)): Settings =
+        Settings(amounts + bitgetContractLimits + mapOf(Setting.Equity to equity, Setting.Available to equity))
 
     internal fun withOpeningBalance(balance: BigDecimal): Settings =
         Settings(amounts + (Setting.Opening to balance))
