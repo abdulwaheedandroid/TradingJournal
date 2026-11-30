@@ -35,7 +35,8 @@ compose.desktop {
         nativeDistributions {
             targetFormats(TargetFormat.Msi)
             packageName = "TradingJournal"
-            packageVersion = "1.0.1"
+            packageVersion = "1.0.10"
+            outputBaseDir.set(layout.buildDirectory.dir("compose/binaries-$packageVersion"))
             modules("jdk.unsupported")
             windows {
                 menu = true

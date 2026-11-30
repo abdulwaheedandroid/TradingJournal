@@ -6,6 +6,7 @@ import androidx.room.Database
 import androidx.room.Entity
 import androidx.room.ForeignKey
 import androidx.room.Index
+import androidx.room.Insert
 import androidx.room.PrimaryKey
 import androidx.room.Query
 import androidx.room.RoomDatabase
@@ -14,7 +15,16 @@ import androidx.sqlite.SQLiteConnection
 import androidx.sqlite.execSQL
 
 internal const val LEGACY_JOURNAL_VERSION = 2
-internal const val JOURNAL_VERSION = 3
+internal const val ROOM_JOURNAL_VERSION = 3
+internal const val QUICK_TRADE_VERSION = 4
+internal const val PAIR_CATALOG_VERSION = 5
+internal const val REASON_CATALOG_VERSION = 6
+internal const val TRADE_FEEDBACK_VERSION = 7
+internal const val REASON_ID_VERSION = 8
+internal const val TIMEFRAME_VERSION = 9
+internal const val JOURNAL_VERSION = TIMEFRAME_VERSION
+internal const val QUICK_TRADE_COLUMNS = "id,pair,direction,entry,stop,target,exit,quantity,fees,reason,closed,pnl,picture"
+internal const val PAIR_COLUMNS = "id,name,archived"
 
 internal val journalColumns = linkedMapOf(
     "settings" to "id,data",
@@ -78,6 +88,9 @@ internal data class TransferRow(
 
 @Dao
 internal interface JournalDao {
+    @Insert
+    suspend fun saveQuickTrade(row: QuickTradeRow): Long
+
     @Query("SELECT data FROM settings WHERE id = 1")
     suspend fun settings(): String?
 
@@ -92,14 +105,146 @@ internal interface JournalDao {
 }
 
 @Database(
-    entities = [SettingsRow::class, TradeRow::class, FillRow::class, TransferRow::class],
+    entities = [SettingsRow::class, TradeRow::class, FillRow::class, TransferRow::class,
+        QuickTradeRow::class, TradingPairRow::class, TradingReasonRow::class, TradingTimeframeRow::class],
     version = JOURNAL_VERSION
 )
 internal abstract class JournalDatabase : RoomDatabase() {
     abstract fun journalDao(): JournalDao
 }
 
-internal val migrateJournalToRoom = object : Migration(LEGACY_JOURNAL_VERSION, JOURNAL_VERSION) {
+@Entity(tableName = "trading_pairs", indices = [Index(value = ["name"], unique = true)])
+internal data class TradingPairRow(
+    @PrimaryKey val id: Long,
+    val name: String,
+    val archived: Boolean
+)
+
+@Entity(
+    tableName = "quick_trades",
+    foreignKeys = [
+        ForeignKey(entity = TradingPairRow::class, parentColumns = ["id"], childColumns = ["pair_id"]),
+        ForeignKey(entity = TradingReasonRow::class, parentColumns = ["id"], childColumns = ["reason_id"]),
+        ForeignKey(entity = TradingTimeframeRow::class, parentColumns = ["id"], childColumns = ["timeframe_id"])
+    ],
+    indices = [Index(value = ["pair_id"]), Index(value = ["reason_id"]), Index(value = ["timeframe_id"])]
+)
+internal data class QuickTradeRow(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val pair: String,
+    val direction: String,
+    val entry: String,
+    val stop: String,
+    val target: String,
+    val exit: String,
+    val quantity: String,
+    val fees: String,
+    val reason: String,
+    val closed: String,
+    val pnl: String,
+    val picture: ByteArray?,
+    @ColumnInfo(name = "pair_id") val pairId: Long,
+    @ColumnInfo(defaultValue = "''") val feedback: String,
+    @ColumnInfo(name = "reason_id") val reasonId: Long,
+    @ColumnInfo(name = "timeframe_id") val timeframeId: Long?
+)
+
+@Entity(tableName = "trading_reasons", indices = [Index(value = ["name"], unique = true)])
+internal data class TradingReasonRow(@PrimaryKey val id: Long, val name: String)
+
+@Entity(tableName = "trading_timeframes", indices = [Index(value = ["name"], unique = true)])
+internal data class TradingTimeframeRow(@PrimaryKey val id: Long, val name: String, val archived: Boolean)
+
+internal val addTradingTimeframes = object : Migration(REASON_ID_VERSION, TIMEFRAME_VERSION) {
+    override fun migrate(connection: SQLiteConnection) {
+        connection.execSQL("CREATE TABLE trading_timeframes (id INTEGER PRIMARY KEY NOT NULL, name TEXT NOT NULL, archived INTEGER NOT NULL)")
+        connection.execSQL("CREATE UNIQUE INDEX index_trading_timeframes_name ON trading_timeframes(name)")
+        connection.execSQL("ALTER TABLE quick_trades ADD COLUMN timeframe_id INTEGER REFERENCES trading_timeframes(id)")
+        connection.execSQL("CREATE INDEX index_quick_trades_timeframe_id ON quick_trades(timeframe_id)")
+    }
+}
+
+internal val addTradingReasonIds = object : Migration(TRADE_FEEDBACK_VERSION, REASON_ID_VERSION) {
+    override fun migrate(connection: SQLiteConnection) {
+        connection.execSQL("ALTER TABLE trading_reasons RENAME TO trading_reasons_v7")
+        connection.execSQL("CREATE TABLE trading_reasons (id INTEGER PRIMARY KEY NOT NULL, name TEXT NOT NULL)")
+        connection.execSQL("CREATE UNIQUE INDEX index_trading_reasons_name ON trading_reasons(name)")
+        connection.execSQL("INSERT INTO trading_reasons(name) SELECT name FROM trading_reasons_v7 ORDER BY name")
+        connection.execSQL("ALTER TABLE quick_trades RENAME TO quick_trades_v7")
+        connection.execSQL("""
+            CREATE TABLE quick_trades (
+                id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, pair TEXT NOT NULL, direction TEXT NOT NULL,
+                entry TEXT NOT NULL, stop TEXT NOT NULL, target TEXT NOT NULL, exit TEXT NOT NULL,
+                quantity TEXT NOT NULL, fees TEXT NOT NULL, reason TEXT NOT NULL, closed TEXT NOT NULL,
+                pnl TEXT NOT NULL, picture BLOB, pair_id INTEGER NOT NULL REFERENCES trading_pairs(id),
+                feedback TEXT NOT NULL DEFAULT '', reason_id INTEGER NOT NULL REFERENCES trading_reasons(id)
+            )
+        """.trimIndent())
+        connection.execSQL("""
+            INSERT INTO quick_trades($QUICK_TRADE_COLUMNS,pair_id,feedback,reason_id)
+            SELECT $QUICK_TRADE_COLUMNS,pair_id,feedback,
+                (SELECT id FROM trading_reasons WHERE name = quick_trades_v7.reason)
+            FROM quick_trades_v7
+        """.trimIndent())
+        connection.execSQL("DROP TABLE quick_trades_v7")
+        connection.execSQL("DROP TABLE trading_reasons_v7")
+        connection.execSQL("CREATE INDEX index_quick_trades_pair_id ON quick_trades(pair_id)")
+        connection.execSQL("CREATE INDEX index_quick_trades_reason_id ON quick_trades(reason_id)")
+    }
+}
+
+internal val addTradeFeedback = object : Migration(REASON_CATALOG_VERSION, TRADE_FEEDBACK_VERSION) {
+    override fun migrate(connection: SQLiteConnection) {
+        connection.execSQL("ALTER TABLE quick_trades ADD COLUMN feedback TEXT NOT NULL DEFAULT ''")
+    }
+}
+
+internal val addTradingReasons = object : Migration(PAIR_CATALOG_VERSION, REASON_CATALOG_VERSION) {
+    override fun migrate(connection: SQLiteConnection) {
+        connection.execSQL("CREATE TABLE trading_reasons (name TEXT PRIMARY KEY NOT NULL)")
+        connection.execSQL("INSERT INTO trading_reasons(name) SELECT DISTINCT reason FROM quick_trades")
+    }
+}
+
+internal val addTradingPairs = object : Migration(QUICK_TRADE_VERSION, PAIR_CATALOG_VERSION) {
+    override fun migrate(connection: SQLiteConnection) {
+        connection.execSQL("CREATE TABLE trading_pairs (id INTEGER PRIMARY KEY NOT NULL, name TEXT NOT NULL, archived INTEGER NOT NULL)")
+        connection.execSQL("CREATE UNIQUE INDEX index_trading_pairs_name ON trading_pairs(name)")
+        connection.execSQL("INSERT INTO trading_pairs(name,archived) VALUES ('BTC/USDT',0)")
+        connection.execSQL("INSERT OR IGNORE INTO trading_pairs(name,archived) SELECT DISTINCT pair,0 FROM quick_trades")
+        connection.execSQL("ALTER TABLE quick_trades RENAME TO quick_trades_v4")
+        connection.execSQL("""
+            CREATE TABLE quick_trades (
+                id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, pair TEXT NOT NULL, direction TEXT NOT NULL,
+                entry TEXT NOT NULL, stop TEXT NOT NULL, target TEXT NOT NULL, exit TEXT NOT NULL,
+                quantity TEXT NOT NULL, fees TEXT NOT NULL, reason TEXT NOT NULL, closed TEXT NOT NULL,
+                pnl TEXT NOT NULL, picture BLOB, pair_id INTEGER NOT NULL REFERENCES trading_pairs(id)
+            )
+        """.trimIndent())
+        connection.execSQL("CREATE INDEX index_quick_trades_pair_id ON quick_trades(pair_id)")
+        connection.execSQL("""
+            INSERT INTO quick_trades($QUICK_TRADE_COLUMNS,pair_id)
+            SELECT $QUICK_TRADE_COLUMNS, (SELECT id FROM trading_pairs WHERE name = quick_trades_v4.pair)
+            FROM quick_trades_v4
+        """.trimIndent())
+        connection.execSQL("DROP TABLE quick_trades_v4")
+    }
+}
+
+internal val addQuickTrades = object : Migration(ROOM_JOURNAL_VERSION, QUICK_TRADE_VERSION) {
+    override fun migrate(connection: SQLiteConnection) {
+        connection.execSQL("""
+            CREATE TABLE quick_trades (
+                id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, pair TEXT NOT NULL, direction TEXT NOT NULL,
+                entry TEXT NOT NULL, stop TEXT NOT NULL, target TEXT NOT NULL, exit TEXT NOT NULL,
+                quantity TEXT NOT NULL, fees TEXT NOT NULL, reason TEXT NOT NULL, closed TEXT NOT NULL,
+                pnl TEXT NOT NULL, picture BLOB
+            )
+        """.trimIndent())
+    }
+}
+
+internal val migrateJournalToRoom = object : Migration(LEGACY_JOURNAL_VERSION, ROOM_JOURNAL_VERSION) {
     override fun migrate(connection: SQLiteConnection) {
         // Room expects explicitly non-null primary keys. Copy records inside Room's migration transaction.
         for (table in journalColumns.keys) {

@@ -98,10 +98,7 @@ private fun JournalApp(journal: Journal) {
     val scope = rememberCoroutineScope()
     val ui = remember(journal, scope) { UiState(journal, scope) }
     LaunchedEffect(ui) {
-        ui.action {
-            ui.refresh()
-            if (ui.settings == null) ui.screen = Screen.Settings
-        }
+        ui.action { ui.refresh() }
     }
     Column(Modifier.fillMaxSize()) {
         Surface(color = MaterialTheme.colorScheme.surface) {
@@ -171,20 +168,33 @@ private fun Heading(value: String) {
 }
 
 @Composable
-private fun Field(label: String, value: String, onChange: (String) -> Unit,
+internal fun Field(label: String, value: String, onChange: (String) -> Unit,
                   modifier: Modifier = Modifier.fillMaxWidth(), multiline: Boolean = false) {
     OutlinedTextField(value, onChange, modifier, label = { Text(label) }, singleLine = !multiline,
         minLines = if (multiline) 2 else 1)
 }
 
 @Composable
-private fun <T> Choice(label: String, value: T, options: List<T>, onChange: (T) -> Unit) {
+@OptIn(ExperimentalMaterial3Api::class)
+internal fun DropdownButton(text: String, expanded: Boolean, onClick: () -> Unit) {
+    OutlinedButton(onClick = onClick) {
+        Text(text, Modifier.weight(1f, fill = false), maxLines = 1,
+            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+        Spacer(Modifier.width(8.dp))
+        ExposedDropdownMenuDefaults.TrailingIcon(expanded)
+    }
+}
+
+@Composable
+internal fun <T> Choice(
+    label: String, value: T, options: List<T>, display: (T) -> String = { it.toString() }, onChange: (T) -> Unit
+) {
     var expanded by remember { mutableStateOf(false) }
     Box {
-        OutlinedButton(onClick = { expanded = true }) { Text("$label · $value ▾") }
+        DropdownButton("$label · ${display(value)}", expanded) { expanded = !expanded }
         DropdownMenu(expanded, onDismissRequest = { expanded = false }) {
             options.forEach { item ->
-                DropdownMenuItem(text = { Text(item.toString()) }, onClick = {
+                DropdownMenuItem(text = { Text(display(item)) }, onClick = {
                     onChange(item)
                     expanded = false
                 })
@@ -200,8 +210,9 @@ private fun Dashboard(journal: Journal, ui: UiState) {
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(16.dp)) {
         Heading("Dashboard")
+        DashboardTrades(journal, ui)
         if (ui.equity.isEmpty()) {
-            Text("Save your opening balance in Settings to start the realized equity graph.")
+            Text("Save your futures account equity in Settings to start the realized equity graph.")
             Button(onClick = { ui.screen = Screen.Settings }) { Text("Open Settings") }
         } else {
             val latest = ui.equity.last()
@@ -270,16 +281,30 @@ private fun Calculator(journal: Journal, ui: UiState) {
     var stop by remember { mutableStateOf("") }
     var target by remember { mutableStateOf("") }
     var notes by remember { mutableStateOf("") }
-    var result by remember(ui.settings, direction, entry, stop, target) { mutableStateOf<Plan?>(null) }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(14.dp)) {
         Heading("Trade Calculator")
-        val settings = ui.settings
+        val settings = remember(ui.settings) { ui.settings?.forNewPlan() }
         if (settings == null) {
-            Text("Save your account figures and contract settings before calculating a trade.")
+            Text("Save your futures equity and leverage in Settings before calculating a trade.")
             Button(onClick = { ui.screen = Screen.Settings }) { Text("Open Settings") }
             return@Column
         }
+        val sizing = remember(settings, direction, entry, stop) {
+            if (entry.isBlank() || stop.isBlank()) null else runCatching {
+                calculate(settings, direction, decimal(entry, "entry price"), decimal(stop, "stop-loss price"))
+            }
+        }
+        val basePlan = sizing?.getOrNull()
+        val targetEstimate = remember(basePlan, target) {
+            basePlan?.let { base ->
+                if (target.isBlank()) Result.success(base) else runCatching {
+                    calculate(settings, base.direction, base.entry, base.stop, decimal(target, "take-profit price"))
+                }
+            }
+        }
+        val plan = targetEstimate?.getOrNull()
+        val targetError = targetEstimate?.exceptionOrNull()?.message
         Text("Sizing equity  ${settings[Setting.Equity].display()} USDT  ·  Fixed risk budget  1%")
         Row(horizontalArrangement = Arrangement.spacedBy(20.dp)) {
             Card(Modifier.weight(1f), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
@@ -287,34 +312,39 @@ private fun Calculator(journal: Journal, ui: UiState) {
                     Choice("Direction", direction, Direction.entries) { direction = it }
                     Field("Entry price (USDT)", entry, { entry = it })
                     Field("Stop-loss price (USDT)", stop, { stop = it })
-                    Field("Take profit (optional)", target, { target = it })
-                    Field("Notes", notes, { notes = it }, multiline = true)
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        fun targetPrice() = target.takeIf(String::isNotBlank)?.let { decimal(it, "target price") }
-                        OutlinedButton(onClick = { ui.action {
-                            result = calculate(settings, direction, decimal(entry, "entry price"),
-                                decimal(stop, "stop price"), targetPrice())
-                        } }) { Text("Calculate") }
-                        Button(onClick = { ui.action("Trade plan saved.") {
-                            val side = direction
-                            val entryPrice = decimal(entry, "entry price")
-                            val stopPrice = decimal(stop, "stop price")
-                            val targetPrice = targetPrice()
-                            val planNotes = notes
-                            val id = withContext(journalIo) {
-                                journal.savePlan(side, entryPrice, stopPrice, targetPrice, planNotes)
-                            }
-                            ui.refresh()
-                            ui.selected = id
-                            ui.screen = Screen.History
-                        } }) { Text("Save plan") }
+                    Field("Take-profit price (USDT, optional)", target, { target = it })
+                    targetError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                    if (target.isBlank() && basePlan != null) {
+                        Text("Blank uses the minimum target for 2× estimated loss after fees.",
+                            style = MaterialTheme.typography.bodySmall)
                     }
+                    Field("Notes", notes, { notes = it }, multiline = true)
+                    Button(enabled = plan != null && !ui.busy, onClick = {
+                        if (plan != null) {
+                            val customTarget = plan.target.takeIf { target.isNotBlank() }
+                            val planNotes = notes
+                            ui.action("Trade plan saved.") {
+                                val id = withContext(journalIo) {
+                                    journal.savePlan(plan.direction, plan.entry, plan.stop, customTarget, planNotes)
+                                }
+                                ui.refresh()
+                                ui.selected = id
+                                ui.screen = Screen.History
+                            }
+                        }
+                    }) { Text("Save plan") }
                 }
             }
             Card(Modifier.weight(1f), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
                 Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
                     Text("Position estimate", style = MaterialTheme.typography.titleLarge)
-                    result?.let { PlanLines(it) } ?: Text("Calculate a plan to see size, estimated loss, and take profit.")
+                    if (basePlan != null) {
+                        PlanLines(plan ?: basePlan, showTargetEstimate = plan != null)
+                    } else {
+                        val sizingError = sizing?.exceptionOrNull()?.message
+                        if (sizingError != null) Text(sizingError, color = MaterialTheme.colorScheme.error)
+                        else Text("Enter your entry and stop-loss prices to calculate the position size.")
+                    }
                     Text("Actual stop fills can exceed planned risk.", style = MaterialTheme.typography.bodySmall)
                 }
             }
@@ -323,19 +353,21 @@ private fun Calculator(journal: Journal, ui: UiState) {
 }
 
 @Composable
-private fun PlanLines(plan: Plan) {
-    val values = listOf(
-        "Quantity" to "${plan.quantity.display()} BTC",
-        "1% risk budget" to "${plan.budget.display()} USDT",
-        "Estimated planned loss" to "${plan.risk.display()} USDT",
-        "Estimated margin with fee reserve" to "${plan.margin.display()} USDT",
-        "Minimum take profit" to "${plan.minimumTarget.display()} USDT",
-        "Chosen take profit" to "${plan.target.display()} USDT",
-        "Estimated net reward" to "${plan.reward.display()} USDT",
-        "Risk-to-reward" to "1 : ${plan.rewardMultiple.display()}",
-        "Estimated entry / stop / target fees" to
-            "${plan.entryFee.display()} / ${plan.stopFee.display()} / ${plan.targetFee.display()} USDT"
-    )
+private fun PlanLines(plan: Plan, showTargetEstimate: Boolean = true) {
+    val values = buildList {
+        add("Position size" to "${plan.quantity.display()} BTC")
+        add("1% risk budget" to "${plan.budget.display()} USDT")
+        add("Estimated planned loss" to "${plan.risk.display()} USDT")
+        add("Estimated margin with fee reserve" to "${plan.margin.display()} USDT")
+        add("2R take-profit threshold" to "${plan.minimumTarget.display()} USDT")
+        if (showTargetEstimate) {
+            add("Chosen take profit" to "${plan.target.display()} USDT")
+            add("Estimated net reward" to "${plan.reward.display()} USDT")
+            add("Risk-to-reward" to "1 : ${plan.rewardMultiple.display()}")
+            add("Estimated entry / stop / target fees" to
+                "${plan.entryFee.display()} / ${plan.stopFee.display()} / ${plan.targetFee.display()} USDT")
+        }
+    }
     for ((label, value) in values) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             Text(label, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
@@ -512,50 +544,7 @@ private fun Detail(journal: Journal, ui: UiState, trade: Trade) {
         dismissButton = { TextButton(onClick = { cancel = false }) { Text("Keep plan") } })
 }
 
-@Composable
-private fun SettingsScreen(journal: Journal, ui: UiState) {
-    val fields = remember(ui.settings, ui.restoreCount) {
-        mutableStateMapOf<Setting, String>().apply {
-            for (setting in Setting.entries) put(setting, ui.settings?.get(setting)?.display().orEmpty())
-        }
-    }
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
-        verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Heading("Settings")
-        Text("Enter your current Bitget account figures and contract limits. Percentage example: 0.06 means 0.06%.")
-        for (pair in Setting.entries.chunked(2)) {
-            Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                pair.forEach { setting ->
-                    Field(setting.label, fields.getValue(setting), { fields[setting] = it }, Modifier.weight(1f))
-                }
-                if (pair.size == 1) Spacer(Modifier.weight(1f))
-            }
-        }
-        Button(onClick = { ui.action("Settings saved.") {
-            val settings = Settings.parse(fields)
-            withContext(journalIo) { journal.saveSettings(settings) }
-            ui.refresh()
-        } }) { Text("Save settings") }
-        HorizontalDivider()
-        Text("Database", style = MaterialTheme.typography.titleMedium)
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            OutlinedButton(onClick = { ui.action {
-                chooseFile("Save database backup", "TradingJournal-Backup.sqlite3")?.let {
-                    withContext(journalIo) { journal.backup(it) }
-                    ui.feedback = "Database backup saved."
-                }
-            } }) { Text("Back up database") }
-            OutlinedButton(onClick = { ui.action {
-                chooseFile("Choose database backup")?.let {
-                    withContext(journalIo) { journal.validateBackup(it) }
-                    ui.backupToRestore = it
-                }
-            } }) { Text("Restore backup") }
-        }
-    }
-}
-
-private fun chooseFile(title: String, suggested: String? = null): Path? {
+internal fun chooseFile(title: String, suggested: String? = null): Path? {
     val chooser = JFileChooser().apply {
         dialogTitle = title
         if (suggested != null) selectedFile = File(suggested)
@@ -570,7 +559,7 @@ private fun chooseFile(title: String, suggested: String? = null): Path? {
     return chooser.selectedFile.toPath()
 }
 
-private fun parseTimestamp(value: String): Instant {
+internal fun parseTimestamp(value: String): Instant {
     if (value.isBlank()) return Instant.now()
     val text = value.trim().replace(' ', 'T')
     return runCatching { java.time.OffsetDateTime.parse(text).toInstant() }.getOrNull()

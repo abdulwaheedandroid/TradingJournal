@@ -26,17 +26,29 @@ enum class FillKind { Entry, Exit }
 
 enum class Setting(val label: String) {
     Opening("Opening journal balance (USDT)"),
-    Equity("Current futures account equity (USDT)"),
+    Equity("Futures account equity (USDT)"),
     Available("Available margin (USDT)"),
     Leverage("Leverage (×)"),
     EntryFee("Estimated entry fee (%)"),
     ExitFee("Estimated exit fee (%)"),
-    Slippage("Estimated stop slippage (%)"),
+    Slippage("Stop slippage allowance (%)"),
     Step("BTC quantity increment"),
     Minimum("Minimum BTC quantity"),
     Notional("Minimum notional (USDT)"),
     Tick("Price tick (USDT)")
 }
+
+// Bitget's public BTCUSDT USDT-M perpetual contract response, 2026-11-28.
+// The price tick is priceEndStep × 10^(-pricePlace).
+internal val bitgetContractLimits = linkedMapOf(
+    Setting.Step to BigDecimal("0.0001"),
+    Setting.Minimum to BigDecimal("0.0001"),
+    Setting.Notional to BigDecimal("5"),
+    Setting.Tick to BigDecimal("0.1")
+)
+
+internal val bitgetTakerFeePercent = BigDecimal("0.06")
+internal val calculatorInputs = listOf(Setting.Equity, Setting.Leverage, Setting.EntryFee, Setting.ExitFee, Setting.Slippage)
 
 data class Settings(private val amounts: Map<Setting, BigDecimal>) {
     init {
@@ -57,9 +69,24 @@ data class Settings(private val amounts: Map<Setting, BigDecimal>) {
 
     operator fun get(key: Setting): BigDecimal = amounts.getValue(key)
 
+    internal fun forNewPlan(): Settings =
+        Settings(amounts + bitgetContractLimits + (Setting.Available to get(Setting.Equity)))
+
+    internal fun withOpeningBalance(balance: BigDecimal): Settings =
+        Settings(amounts + (Setting.Opening to balance))
+
     companion object {
         fun parse(fields: Map<Setting, String>) =
             Settings(Setting.entries.associateWith { decimal(fields.getValue(it), it.label) })
+
+        internal fun fromCalculatorInputs(fields: Map<Setting, String>): Settings {
+            val inputs = calculatorInputs.associateWith { field ->
+                val raw = fields.getValue(field)
+                decimal(if (field == Setting.Slippage) raw.ifBlank { "0" } else raw, field.label)
+            }
+            val equity = inputs.getValue(Setting.Equity)
+            return Settings(inputs + bitgetContractLimits + mapOf(Setting.Opening to equity, Setting.Available to equity))
+        }
     }
 }
 
@@ -166,6 +193,12 @@ data class Trade(
     val exited get() = fills.filter { it.kind == FillKind.Exit }.sumOf { it.quantity }
     val open get() = entered - exited
     val realizedR get() = pnl?.let { ratio(it, plan.risk) }
+    val averageExit: BigDecimal?
+        get() {
+            val exits = fills.filter { it.kind == FillKind.Exit }
+            if (exits.isEmpty()) return null
+            return exits.sumOf { it.price * it.quantity }.divide(exits.sumOf { it.quantity }, 12, RoundingMode.HALF_UP)
+        }
 
     fun netPnl(signedFunding: BigDecimal): BigDecimal {
         require(entered > ZERO && open.signum() == 0) { "Exit the entire entered quantity before closing." }

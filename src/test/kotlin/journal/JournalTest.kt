@@ -88,6 +88,23 @@ class CalculatorTest {
         }
         assertTrue(impossibleTarget.message.orEmpty().contains("No positive price"))
     }
+
+    @Test
+    fun calculatorInputsUseLiveContractDefaultsAndOptionalSlippage() {
+        val settings = Settings.fromCalculatorInputs(mapOf(
+            Setting.Equity to "100", Setting.Leverage to "1",
+            Setting.EntryFee to "0.06", Setting.ExitFee to "0.06", Setting.Slippage to ""
+        ))
+        assertAmount("100", settings[Setting.Available])
+        assertAmount("0", settings[Setting.Slippage])
+        assertAmount("0.0001", settings[Setting.Step])
+        assertAmount("0.0001", settings[Setting.Minimum])
+        assertAmount("5", settings[Setting.Notional])
+        assertAmount("0.1", settings[Setting.Tick])
+        val legacySettings = sample(Setting.Available to "12")
+        assertAmount("1000", legacySettings.forNewPlan()[Setting.Available])
+        assertAmount("0.0001", legacySettings.forNewPlan()[Setting.Step])
+    }
 }
 
 class JournalTest {
@@ -115,6 +132,8 @@ class JournalTest {
         val reopened = open(file)
         assertEquals(plan, reopened.trades().single().plan)
         assertAmount("2500", reopened.settings()?.get(Setting.Equity))
+        assertAmount("2500", reopened.settings()?.get(Setting.Available))
+        assertAmount("1000", reopened.settings()?.get(Setting.Opening))
         assertEquals(1, reopened.equity().size)
 
         fun fill(seconds: Long, kind: FillKind, price: String, qty: String, fee: String) =
@@ -180,7 +199,7 @@ class JournalTest {
         assertFails { journal.restore(invalid) }
         assertAmount("1900", journal.settings()?.get(Setting.Equity))
         journal.restore(backup)
-        assertEquals(original, journal.settings())
+        assertEquals(original.forNewPlan(), journal.settings())
         assertEquals(trades, journal.trades())
         assertEquals(points, journal.equity())
     }
@@ -198,7 +217,224 @@ class JournalTest {
             assertFailsWith<IllegalArgumentException> { journal.restore(target) }
         }
 
-        assertEquals(sample(), journal.settings())
+        assertEquals(sample().forNewPlan(), journal.settings())
+    }
+
+    @Test
+    fun quickTradesCalculateNetPnlAndKeepPicturesInBackups() {
+        val directory = temporary.root.toPath()
+        val file = directory.resolve("live.sqlite3")
+        val journal = open(file)
+        journal.saveSettings(sample())
+        val trade = QuickTrade("ETH/USDT", Direction.Long, d("100"), d("90"), d("120"), d("110"),
+            d("2"), d("1.25"), "Breakout", now, "Followed the stop.\nReview exit timing.")
+        val picture = tradePicture()
+        val timeframe = journal.addTimeframe("5m")
+        val ethUsdt = journal.addPair(" eth / usdt ")
+        val ethEur = journal.addPair("ETH/EUR")
+        assertFailsWith<IllegalArgumentException> { journal.saveQuickTrade(ethUsdt.id, 0, trade, picture, timeframe.id) }
+        val reason = journal.addTradingReason("  Breakout  ")
+        assertEquals("Breakout", reason.name)
+        assertFailsWith<IllegalArgumentException> { journal.addTradingReason("breakout") }
+        journal.addTradingReason("Retest")
+        assertFailsWith<IllegalArgumentException> { journal.addPair("ETH/USDT") }
+        val longId = journal.saveQuickTrade(ethUsdt.id, reason.id, trade, picture, timeframe.id)
+        val short = trade.copy(direction = Direction.Short, stop = d("110"), target = d("80"), exit = d("90"),
+            closed = now.plusSeconds(1), fees = BigDecimal.ZERO)
+        journal.saveQuickTrade(ethUsdt.id, reason.id, short, picture, timeframe.id)
+        val eur = trade.copy(pair = "ETH/EUR", exit = d("95"), closed = now.plusSeconds(2))
+        journal.saveQuickTrade(ethEur.id, reason.id, eur, picture, timeframe.id)
+
+        assertAmount("18.75", trade.pnl)
+        assertAmount("20", short.pnl)
+        assertAmount("-11.25", eur.pnl)
+        assertEquals("Win", trade.pnl.tradeOutcome)
+        assertEquals("Loss", eur.pnl.tradeOutcome)
+        assertEquals("Break-even", trade.copy(fees = d("20")).pnl.tradeOutcome)
+        assertEquals("Loss", trade.copy(fees = d("21")).pnl.tradeOutcome)
+        val backup = directory.resolve("backup.sqlite3")
+        journal.backup(backup)
+        val reopened = open(file)
+        val snapshot = reopened.snapshot()
+        assertEquals(listOf(eur, short, trade), snapshot.quickTrades.map { it.trade })
+        assertAmount("1038.75", snapshot.equity.last().equity)
+        assertTrue(picture.contentEquals(reopened.quickTradePicture(longId)))
+
+        val restored = open(directory.resolve("restored.sqlite3"))
+        restored.restore(backup)
+        assertEquals(snapshot, restored.snapshot())
+        assertTrue(picture.contentEquals(restored.quickTradePicture(longId)))
+        val csv = directory.resolve("export.csv")
+        restored.export(csv)
+        assertTrue(Files.readString(csv).contains("\"Quick entry\",\"ETH/EUR\""))
+        assertTrue(Files.readString(csv).contains("\"Win\",\"Followed the stop.\nReview exit timing.\""))
+
+        val olderBackup = Files.copy(backup, directory.resolve("v7.sqlite3"))
+        BundledSQLiteDriver().open(olderBackup.toString()).use { db ->
+            db.execSQL("PRAGMA foreign_keys=OFF")
+            db.execSQL("""
+                CREATE TABLE legacy_quick AS
+                SELECT id,pair,direction,entry,stop,target,exit,quantity,fees,reason,closed,pnl,picture,pair_id,feedback
+                FROM quick_trades
+            """.trimIndent())
+            db.execSQL("DROP TABLE quick_trades")
+            db.execSQL("ALTER TABLE legacy_quick RENAME TO quick_trades")
+            db.execSQL("CREATE TABLE legacy_reasons (name TEXT PRIMARY KEY NOT NULL)")
+            db.execSQL("INSERT INTO legacy_reasons(name) SELECT name FROM trading_reasons")
+            db.execSQL("DROP TABLE trading_reasons")
+            db.execSQL("DROP TABLE trading_timeframes")
+            db.execSQL("ALTER TABLE legacy_reasons RENAME TO trading_reasons")
+            db.execSQL("PRAGMA user_version=7")
+        }
+        val legacyRestore = open(directory.resolve("restored-v7.sqlite3"))
+        legacyRestore.restore(olderBackup)
+        val migrated = open(Files.copy(olderBackup, directory.resolve("migrated-v7.sqlite3")))
+        for (updated in listOf(legacyRestore, migrated)) {
+            val result = updated.snapshot()
+            assertEquals(snapshot.quickTrades.map { it.trade }, result.quickTrades.map { it.trade })
+            val reasonId = result.reasons.single { it.name == reason.name }.id
+            assertTrue(result.quickTrades.all { it.reasonId == reasonId })
+        }
+
+        restored.renamePair(ethUsdt.id, "ETH2/USDT")
+        restored.renameTradingReason(reason.id, "Resistance breakout")
+        assertFailsWith<IllegalArgumentException> { restored.renameTradingReason(reason.id, "RETEST") }
+        restored.setPairArchived(ethUsdt.id, true)
+        val corrected = restored.snapshot()
+        assertTrue(corrected.pairs.single { it.id == ethUsdt.id }.archived)
+        assertEquals(listOf("ETH2/USDT", "ETH2/USDT"), corrected.quickTrades
+            .filter { it.pairId == ethUsdt.id }.map { it.trade.pair })
+        assertEquals(3, corrected.quickTrades.count { it.reasonId == reason.id && it.trade.reason == "Resistance breakout" })
+        assertAmount("1038.75", corrected.equity.last().equity)
+        assertFailsWith<IllegalArgumentException> { restored.renamePair(ethUsdt.id, "ETH2/GBP") }
+        assertFailsWith<IllegalArgumentException> {
+            restored.saveQuickTrade(ethUsdt.id, reason.id, trade.copy(pair = "ETH2/USDT", reason = "Resistance breakout"), picture, timeframe.id)
+        }
+        val editedBackup = directory.resolve("edited-backup.sqlite3")
+        restored.backup(editedBackup)
+        val restoredEdits = open(directory.resolve("restored-edits.sqlite3"))
+        restoredEdits.restore(editedBackup)
+        assertEquals(corrected, restoredEdits.snapshot())
+        val savedWithOldLabel = restoredEdits.saveQuickTrade(ethEur.id, reason.id, eur, picture, timeframe.id)
+        val updatedTrade = restoredEdits.snapshot().quickTrades.single { it.id == savedWithOldLabel }
+        assertEquals(reason.id, updatedTrade.reasonId)
+        assertEquals("Resistance breakout", updatedTrade.trade.reason)
+    }
+
+    @Test
+    fun registersPreviouslyLoggedPairsWhenMigratingAndRestoringVersionFour() {
+        val directory = temporary.root.toPath()
+        val current = open(directory.resolve("current.sqlite3"))
+        val pair = current.addPair("SOL/USDT")
+        val trade = QuickTrade(pair.name, Direction.Long, d("100"), d("95"), d("110"), d("108"),
+            d("1"), d("0.25"), "Previous record", now)
+        val reason = current.addTradingReason(trade.reason)
+        current.saveQuickTrade(pair.id, reason.id, trade, tradePicture(), current.addTimeframe("5m").id)
+        val old = directory.resolve("v4.sqlite3")
+        current.backup(old)
+        BundledSQLiteDriver().open(old.toString()).use { db ->
+            db.execSQL("PRAGMA foreign_keys=OFF")
+            db.execSQL("ALTER TABLE quick_trades RENAME TO quick_trades_v5")
+            db.execSQL("""
+                CREATE TABLE quick_trades (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, pair TEXT NOT NULL, direction TEXT NOT NULL,
+                    entry TEXT NOT NULL, stop TEXT NOT NULL, target TEXT NOT NULL, exit TEXT NOT NULL,
+                    quantity TEXT NOT NULL, fees TEXT NOT NULL, reason TEXT NOT NULL, closed TEXT NOT NULL,
+                    pnl TEXT NOT NULL, picture BLOB
+                )
+            """.trimIndent())
+            db.execSQL("""
+                INSERT INTO quick_trades(id,pair,direction,entry,stop,target,exit,quantity,fees,reason,closed,pnl,picture)
+                SELECT id,pair,direction,entry,stop,target,exit,quantity,fees,reason,closed,pnl,picture
+                FROM quick_trades_v5
+            """.trimIndent())
+            db.execSQL("DROP TABLE quick_trades_v5")
+            db.execSQL("DROP TABLE trading_pairs")
+            db.execSQL("DROP TABLE trading_reasons")
+            db.execSQL("DROP TABLE trading_timeframes")
+            db.execSQL("PRAGMA user_version=4")
+        }
+        val toMigrate = Files.copy(old, directory.resolve("to-migrate.sqlite3"))
+        val restored = open(directory.resolve("restored.sqlite3"))
+        restored.restore(old)
+        for (journal in listOf(open(toMigrate), restored)) {
+            val result = journal.snapshot()
+            val migratedPair = result.pairs.single { it.name == pair.name }
+            assertEquals(migratedPair.id, result.quickTrades.single().pairId)
+            assertEquals(trade, result.quickTrades.single().trade)
+            assertEquals(trade.reason, result.reasons.single().name)
+            assertEquals(result.reasons.single().id, result.quickTrades.single().reasonId)
+        }
+    }
+
+    @Test
+    fun newTradesRequireAnActiveTimeframeAndPictureWhileLegacyTradesStillLoad() {
+        val directory = temporary.root.toPath()
+        val journal = open(directory.resolve("live.sqlite3"))
+        val pair = journal.snapshot().pairs.single()
+        val reason = journal.addTradingReason("Breakout")
+        val trade = QuickTrade(pair.name, Direction.Long, d("100"), d("95"), d("110"), d("108"),
+            d("1"), d("0.25"), reason.name, now)
+        val picture = tradePicture()
+        val timeframe = journal.addTimeframe(" 15m ")
+        assertEquals("15m", timeframe.name)
+        assertFailsWith<IllegalArgumentException> { journal.addTimeframe("15M") }
+        assertFailsWith<IllegalArgumentException> { journal.saveQuickTrade(pair.id, reason.id, trade, picture, null) }
+        assertFailsWith<IllegalArgumentException> { journal.saveQuickTrade(pair.id, reason.id, trade, null, timeframe.id) }
+        assertFailsWith<IllegalArgumentException> { journal.saveQuickTrade(0, reason.id, trade, picture, timeframe.id) }
+        assertTrue(journal.snapshot().quickTrades.isEmpty())
+        val tradeId = journal.saveQuickTrade(pair.id, reason.id, trade, picture, timeframe.id)
+        journal.renameTimeframe(timeframe.id, "30m")
+        journal.setTimeframeArchived(timeframe.id, true)
+        assertFailsWith<IllegalArgumentException> { journal.saveQuickTrade(pair.id, reason.id, trade, picture, timeframe.id) }
+
+        val backup = directory.resolve("timeframes.sqlite3")
+        journal.backup(backup)
+        val restored = open(directory.resolve("restored.sqlite3"))
+        restored.restore(backup)
+        assertEquals(journal.snapshot(), restored.snapshot())
+        assertEquals("30m", restored.snapshot().quickTrades.single().timeframe)
+        assertTrue(restored.snapshot().timeframes.single().archived)
+        val csv = directory.resolve("trades.csv")
+        restored.export(csv)
+        assertTrue(Files.readString(csv).contains("\"30m\",\"Long\""))
+        restored.setTimeframeArchived(timeframe.id, false)
+        restored.saveQuickTrade(pair.id, reason.id, trade, picture, timeframe.id)
+
+        val legacy = Files.copy(backup, directory.resolve("v8.sqlite3"))
+        BundledSQLiteDriver().open(legacy.toString()).use { db ->
+            db.execSQL("ALTER TABLE quick_trades RENAME TO quick_trades_v9")
+            db.execSQL("""
+                CREATE TABLE quick_trades (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, pair TEXT NOT NULL, direction TEXT NOT NULL,
+                    entry TEXT NOT NULL, stop TEXT NOT NULL, target TEXT NOT NULL, exit TEXT NOT NULL,
+                    quantity TEXT NOT NULL, fees TEXT NOT NULL, reason TEXT NOT NULL, closed TEXT NOT NULL,
+                    pnl TEXT NOT NULL, picture BLOB, pair_id INTEGER NOT NULL REFERENCES trading_pairs(id),
+                    feedback TEXT NOT NULL DEFAULT '', reason_id INTEGER NOT NULL REFERENCES trading_reasons(id)
+                )
+            """.trimIndent())
+            db.execSQL("""
+                INSERT INTO quick_trades
+                SELECT id,pair,direction,entry,stop,target,exit,quantity,fees,reason,closed,pnl,NULL,pair_id,feedback,reason_id
+                FROM quick_trades_v9
+            """.trimIndent())
+            db.execSQL("DROP TABLE quick_trades_v9")
+            db.execSQL("CREATE INDEX index_quick_trades_pair_id ON quick_trades(pair_id)")
+            db.execSQL("CREATE INDEX index_quick_trades_reason_id ON quick_trades(reason_id)")
+            db.execSQL("DROP TABLE trading_timeframes")
+            db.execSQL("PRAGMA user_version=8")
+        }
+        val migrated = open(Files.copy(legacy, directory.resolve("migrated.sqlite3")))
+        restored.restore(legacy)
+        for (updated in listOf(migrated, restored)) {
+            val snapshot = updated.snapshot()
+            assertTrue(snapshot.timeframes.isEmpty())
+            val original = snapshot.quickTrades.single()
+            assertEquals(tradeId, original.id)
+            assertEquals(trade, original.trade)
+            assertEquals(null, original.timeframe)
+            assertTrue(!original.hasPicture)
+        }
     }
 
     @Test
@@ -293,11 +529,12 @@ class JournalTest {
         room.restore(backup)
         assertEquals(trade, room.trades().single())
         assertEquals(43L, room.savePlan(Direction.Long, d("60000"), d("59700"), null, "New plan"))
+        assertAmount("0.0001", room.trades().first().plan.assumptions[Setting.Step])
 
         BundledSQLiteDriver().open(file.toString()).use { db ->
             db.prepare("PRAGMA user_version").use {
                 assertTrue(it.step())
-                assertEquals(3L, it.getLong(0))
+                assertEquals(JOURNAL_VERSION.toLong(), it.getLong(0))
             }
         }
         BundledSQLiteDriver().open(backup.toString()).use { db ->
@@ -309,3 +546,7 @@ class JournalTest {
     }
 }
 
+
+private fun tradePicture(): ByteArray = java.util.Base64.getDecoder().decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aY3sAAAAASUVORK5CYII="
+)

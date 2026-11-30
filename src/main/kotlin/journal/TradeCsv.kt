@@ -3,7 +3,7 @@ package journal
 import java.nio.file.Files
 import java.nio.file.Path
 
-internal fun writeTradeCsv(target: Path, trades: List<Trade>) {
+internal fun writeTradeCsv(target: Path, trades: List<Trade>, quickTrades: List<LoggedTrade>) {
     Files.newBufferedWriter(target).use { writer ->
         fun row(vararg values: Any?) {
             writer.appendLine(values.joinToString(",") {
@@ -15,19 +15,32 @@ internal fun writeTradeCsv(target: Path, trades: List<Trade>) {
         row("ID", "Created UTC", "Status", "Exchange", "Market", "Timeframe", "Direction", "Sizing equity USDT",
             "Entry", "Stop", "Target", "Minimum target", "BTC", "Budget USDT", "Estimated risk USDT",
             "Estimated reward USDT", "Estimated margin USDT", "Reward per unit risk", "Closed UTC",
-            "Net P&L USDT", "Funding USDT", "Realized R", "Notes", "Deviations", "Fills (UTC/type/price/BTC/fee)")
+            "Net P&L USDT", "Funding USDT", "Realized R", "Notes", "Deviations", "Fills (UTC/type/price/BTC/fee)",
+            "Workflow", "Pair", "Actual exit", "Quick quantity", "Quick fees", "Quick net P&L", "Quote currency",
+            "Picture attached", "Outcome", "Trade feedback")
         for (trade in trades) {
             val p = trade.plan
-            val notes = if (trade.notes.trimStart().firstOrNull() in listOf('=', '+', '-', '@'))
-                "'${trade.notes}" else trade.notes
             row(trade.id, trade.created, trade.status, "Bitget", "BTCUSDT USDT-M", "5m", p.direction,
                 p.assumptions[Setting.Equity].display(), p.entry.display(), p.stop.display(),
                 p.target.display(), p.minimumTarget.display(), p.quantity.display(), p.budget.display(),
                 p.risk.display(), p.reward.display(), p.margin.display(), p.rewardMultiple.display(),
                 trade.closed, trade.pnl?.display(), trade.funding?.display(), trade.realizedR?.display(),
-                notes, trade.deviations().joinToString("\n"), trade.fills.joinToString("\n") {
+                spreadsheetText(trade.notes), trade.deviations().joinToString("\n"), trade.fills.joinToString("\n") {
                     "${it.time} / ${it.kind} / ${it.price.display()} / ${it.quantity.display()} / ${it.fee.display()}"
-                })
+                }, "Planned", "BTC/USDT", trade.averageExit?.display(), null, null, null, "USDT", false,
+                trade.pnl?.tradeOutcome, null)
+        }
+        for (record in quickTrades) {
+            val (id, trade, hasPicture) = record
+            row(id, null, Status.Closed, null, null, record.timeframe?.let(::spreadsheetText), trade.direction, null,
+                trade.entry.display(), trade.stop.display(), trade.target.display(), null, null, null, null,
+                null, null, null, trade.closed, null, null, null,
+                spreadsheetText(trade.reason), null, null, "Quick entry", trade.pair, trade.exit.display(),
+                trade.quantity.display(), trade.fees.display(), trade.pnl.display(), trade.quote, hasPicture,
+                trade.pnl.tradeOutcome, spreadsheetText(trade.feedback))
         }
     }
 }
+
+private fun spreadsheetText(text: String): String =
+    if (text.trimStart().firstOrNull() in listOf('=', '+', '-', '@')) "'$text" else text
