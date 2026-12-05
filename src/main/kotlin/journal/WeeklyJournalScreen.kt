@@ -1,5 +1,6 @@
 package journal
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -104,13 +105,8 @@ private fun WeeklyTradeCard(journal: Journal, trade: ReviewTrade, zone: ZoneId) 
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text("${trade.day.format(dayFormat)} · ${trade.pair} · ${trade.side.name}" +
                     trade.timeframe?.let { " · $it" }.orEmpty(), fontWeight = FontWeight.SemiBold)
-                val color = when (trade.pnl.signum()) {
-                    -1 -> MaterialTheme.colorScheme.error
-                    1 -> MaterialTheme.colorScheme.primary
-                    else -> MaterialTheme.colorScheme.onSurface
-                }
                 Text("${trade.pnl.tradeOutcome} · ${trade.pnl.display()} ${trade.quote}" +
-                    trade.reason?.let { " · $it" }.orEmpty(), color = color)
+                    trade.reason?.let { " · $it" }.orEmpty(), color = tradeOutcomeColor(trade.pnl))
             }
             Text(toggleLabel, color = MaterialTheme.colorScheme.primary)
         }
@@ -175,15 +171,19 @@ private fun DayCard(
     val colors = MaterialTheme.colorScheme
     val background = when {
         totals.isNotEmpty() && totals.values.all { it.signum() < 0 } -> colors.errorContainer
-        totals.isNotEmpty() && totals.values.all { it.signum() > 0 } -> colors.primaryContainer
-        else -> colors.surfaceVariant
+        totals.isNotEmpty() && totals.values.all { it.signum() > 0 } -> WinContainer
+        totals.isNotEmpty() && totals.values.all { it.signum() == 0 } -> BreakEvenContainer
+        else -> colors.surfaceContainerLow
     }
     OutlinedCard(onClick = onClick, modifier = modifier.heightIn(min = 94.dp),
+        border = BorderStroke(1.dp, if (selected) colors.primary else colors.outlineVariant),
         colors = CardDefaults.outlinedCardColors(containerColor = background)) {
         Column(Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(day.format(dayFormat), fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal)
             Text("${trades.size} closed", style = MaterialTheme.typography.labelMedium)
-            totals.forEach { (quote, pnl) -> Text("${pnl.display()} $quote", style = MaterialTheme.typography.labelMedium) }
+            totals.forEach { (quote, pnl) ->
+                Text("${pnl.display()} $quote", color = tradeOutcomeColor(pnl), style = MaterialTheme.typography.labelMedium)
+            }
         }
     }
 }

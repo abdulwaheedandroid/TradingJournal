@@ -87,7 +87,7 @@ internal fun DashboardTrades(ui: UiState, visible: List<DashboardRow>, hasTrades
         HorizontalDivider()
         LazyColumn(Modifier.fillMaxWidth().heightIn(max = 320.dp)) {
             items(visible.sortedByDescending { it.time }) { row ->
-                TradeTableLine(row.cells, Modifier.clickable { ui.openTrade(row.key) }, dashboardOutcomeColor(row.pnl))
+                TradeTableLine(row.cells, Modifier.clickable { ui.openTrade(row.key) }, tradeOutcomeColor(row.pnl))
                 HorizontalDivider()
             }
         }
@@ -139,14 +139,6 @@ internal data class DashboardRow(
     val time: Instant, val pairId: Long?, val strategyId: Long?, val pnl: BigDecimal?, val key: TradeKey,
     val cells: List<String>
 )
-
-@Composable
-private fun dashboardOutcomeColor(pnl: BigDecimal?): Color = when (pnl?.signum()) {
-    1 -> Color(0xFF21633C)
-    -1 -> MaterialTheme.colorScheme.error
-    0 -> Color(0xFF785A08)
-    else -> MaterialTheme.colorScheme.onSurface
-}
 
 @Composable
 private fun TradeTableLine(cells: List<String>, modifier: Modifier = Modifier, color: Color = Color.Unspecified) {

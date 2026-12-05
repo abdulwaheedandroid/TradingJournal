@@ -18,7 +18,10 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path as ChartPath
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -62,16 +65,7 @@ fun main() = application {
     Window(onCloseRequest = ::exitApplication, title = "Trading Journal",
         state = rememberWindowState(width = 1150.dp, height = 820.dp)) {
         SideEffect { window.minimumSize = Dimension(860, 640) }
-        MaterialTheme(colorScheme = lightColorScheme(
-            primary = Color(0xFF236050),
-            onPrimary = Color.White,
-            primaryContainer = Color(0xFFD9EEE5),
-            secondary = Color(0xFF315B82),
-            background = Color(0xFFF5F7F5),
-            surface = Color(0xFFFFFFFF),
-            surfaceVariant = Color(0xFFE8EEE9),
-            onSurface = Color(0xFF172A24)
-        )) {
+        JournalTheme {
             Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
                 val result = opened
                 val journal = result?.getOrNull()
@@ -113,9 +107,12 @@ private fun JournalApp(journal: Journal) {
         ui.action { ui.refresh() }
     }
     Column(Modifier.fillMaxSize()) {
-        Surface(color = MaterialTheme.colorScheme.surface) {
-            Text("Trading Journal", Modifier.fillMaxWidth().padding(horizontal = 28.dp, vertical = 12.dp),
-                style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
+        Surface(color = MaterialTheme.colorScheme.surfaceContainerLow) {
+            Row(Modifier.fillMaxWidth().padding(horizontal = 28.dp, vertical = 14.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                JournalMark()
+                Text("Trading Journal", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+            }
         }
         Row(Modifier.fillMaxWidth().selectableGroup().padding(horizontal = 28.dp, vertical = 10.dp),
             horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -185,12 +182,12 @@ private fun JournalTab(label: String, selected: Boolean, onClick: () -> Unit) {
         color = when {
             selected -> colors.primaryContainer
             hovered -> colors.surfaceVariant
-            else -> colors.background
+            else -> colors.surfaceContainerLow
         },
         contentColor = if (selected) colors.onPrimaryContainer else colors.onSurface,
         border = BorderStroke(1.dp, when {
             focused -> colors.primary
-            selected -> colors.primaryContainer
+            selected -> colors.primary.copy(alpha = 0.45f)
             else -> colors.outlineVariant
         })
     ) {
@@ -200,6 +197,25 @@ private fun JournalTab(label: String, selected: Boolean, onClick: () -> Unit) {
             contentAlignment = Alignment.Center
         ) {
             Text(label, style = MaterialTheme.typography.labelLarge)
+        }
+    }
+}
+
+@Composable
+private fun JournalMark() {
+    val colors = MaterialTheme.colorScheme
+    Surface(shape = MaterialTheme.shapes.small, color = colors.primaryContainer) {
+        Canvas(Modifier.size(34.dp).padding(7.dp)) {
+            val points = listOf(
+                Offset(0f, size.height * .76f),
+                Offset(size.width * .32f, size.height * .46f),
+                Offset(size.width * .57f, size.height * .62f),
+                Offset(size.width, size.height * .20f)
+            )
+            for ((start, end) in points.zipWithNext()) {
+                drawLine(colors.onPrimaryContainer, start, end, strokeWidth = 2.dp.toPx(), cap = StrokeCap.Round)
+            }
+            drawCircle(WinColor, 2.dp.toPx(), points.last())
         }
     }
 }
@@ -328,17 +344,44 @@ private fun Dashboard(journal: Journal, ui: UiState) {
 
 @Composable
 private fun DashboardWinRate(outcomes: DashboardOutcomes) {
+    val colors = MaterialTheme.colorScheme
     OutlinedCard(Modifier.fillMaxWidth()) {
-        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
-            horizontalArrangement = Arrangement.spacedBy(16.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text("Win rate", style = MaterialTheme.typography.titleMedium)
-            Text(outcomes.winRate?.let { "${it.display()}%" } ?: "—",
-                style = MaterialTheme.typography.headlineSmall, color = MaterialTheme.colorScheme.primary)
-            Text(
-                if (outcomes.closed == 0) "No closed trades in this selection"
-                else "${outcomes.wins} wins · ${outcomes.losses} losses · ${outcomes.breakEven} break-even",
-                style = MaterialTheme.typography.bodyMedium
-            )
+        Row(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 14.dp),
+            horizontalArrangement = Arrangement.spacedBy(24.dp), verticalAlignment = Alignment.CenterVertically) {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text("Win rate", style = MaterialTheme.typography.labelLarge, color = colors.onSurfaceVariant)
+                Text(outcomes.winRate?.let { "${it.display()}%" } ?: "—",
+                    style = MaterialTheme.typography.headlineSmall, color = colors.primary, fontWeight = FontWeight.Bold)
+            }
+            if (outcomes.closed == 0) {
+                Text("No closed trades in this selection", color = colors.onSurfaceVariant,
+                    style = MaterialTheme.typography.bodyMedium)
+            } else {
+                Column(Modifier.widthIn(max = 350.dp).weight(1f, fill = false),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    val segments = listOf(outcomes.wins to WinColor, outcomes.losses to colors.error,
+                        outcomes.breakEven to BreakEvenColor).filter { it.first > 0 }
+                    Surface(shape = MaterialTheme.shapes.small, color = colors.surfaceVariant) {
+                        Canvas(Modifier.fillMaxWidth().height(7.dp)) {
+                            var x = 0f
+                            segments.forEach { (count, color) ->
+                                val width = size.width * count / outcomes.closed
+                                drawRect(color, topLeft = Offset(x, 0f),
+                                    size = androidx.compose.ui.geometry.Size(width, size.height))
+                                x += width
+                            }
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                        Text("${outcomes.wins} ${if (outcomes.wins == 1) "win" else "wins"}", color = WinColor,
+                            style = MaterialTheme.typography.labelMedium)
+                        Text("${outcomes.losses} ${if (outcomes.losses == 1) "loss" else "losses"}", color = colors.error,
+                            style = MaterialTheme.typography.labelMedium)
+                        Text("${outcomes.breakEven} break-even", color = BreakEvenColor,
+                            style = MaterialTheme.typography.labelMedium)
+                    }
+                }
+            }
         }
     }
 }
@@ -348,16 +391,18 @@ private fun SeriesCard(label: String, latest: BigDecimal, values: List<BigDecima
     val low = values.min()
     val high = values.max()
     val grid = MaterialTheme.colorScheme.outlineVariant
-    Card(modifier, colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
+    OutlinedCard(modifier) {
         Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text(label, style = MaterialTheme.typography.titleMedium)
-            Text("${latest.display()} USDT", style = MaterialTheme.typography.headlineSmall, color = color)
-            Text("High  ${high.display()}", style = MaterialTheme.typography.labelSmall)
+            Text(label, style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text("${latest.display()} USDT", style = MaterialTheme.typography.headlineSmall, color = color,
+                fontWeight = FontWeight.Bold)
+            Text("High  ${high.display()}", style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
             Canvas(Modifier.fillMaxWidth().height(165.dp)) {
                 val inset = 5.dp.toPx()
                 for (fraction in listOf(0f, .5f, 1f)) {
                     val y = inset + fraction * (size.height - 2 * inset)
-                    drawLine(grid, Offset(0f, y), Offset(size.width, y))
+                    drawLine(grid, Offset(0f, y), Offset(size.width, y), strokeWidth = 1.dp.toPx())
                 }
                 fun point(index: Int): Offset {
                     val x = inset + (size.width - 2 * inset) * index / (values.size - 1).coerceAtLeast(1)
@@ -365,10 +410,31 @@ private fun SeriesCard(label: String, latest: BigDecimal, values: List<BigDecima
                         else ratio(values[index] - low, high - low).toFloat()
                     return Offset(x, size.height - inset - fraction * (size.height - 2 * inset))
                 }
-                for (i in 1..values.lastIndex) drawLine(color, point(i - 1), point(i), 2.dp.toPx())
-                drawCircle(color, 4.dp.toPx(), point(values.lastIndex))
+                val first = point(0)
+                val last = point(values.lastIndex)
+                if (values.size > 1) {
+                    val line = ChartPath().apply {
+                        moveTo(first.x, first.y)
+                        for (i in 1..values.lastIndex) {
+                            val next = point(i)
+                            lineTo(next.x, next.y)
+                        }
+                    }
+                    val area = ChartPath().apply {
+                        addPath(line)
+                        lineTo(last.x, size.height - inset)
+                        lineTo(first.x, size.height - inset)
+                        close()
+                    }
+                    drawPath(area, Brush.verticalGradient(listOf(color.copy(alpha = .24f), color.copy(alpha = .01f))))
+                    drawPath(line, color, style = androidx.compose.ui.graphics.drawscope.Stroke(
+                        width = 2.dp.toPx(), cap = StrokeCap.Round))
+                }
+                drawCircle(color.copy(alpha = .22f), 7.dp.toPx(), last)
+                drawCircle(color, 3.5.dp.toPx(), last)
             }
-            Text("Low  ${low.display()}", style = MaterialTheme.typography.labelSmall)
+            Text("Low  ${low.display()}", style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
 }
