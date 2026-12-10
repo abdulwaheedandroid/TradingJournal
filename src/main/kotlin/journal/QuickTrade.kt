@@ -78,5 +78,5 @@ internal data class TradingTimeframe(val id: Long, val name: String, val archive
 
 internal data class LoggedTrade(
     val id: Long, val trade: QuickTrade, val hasPicture: Boolean, val pairId: Long, val reasonId: Long,
-    val timeframe: String? = null
+    val timeframe: String? = null, val candlePattern: String? = null
 )

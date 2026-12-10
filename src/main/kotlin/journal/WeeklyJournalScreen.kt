@@ -75,7 +75,7 @@ internal fun WeeklyJournal(journal: Journal, ui: UiState) {
             }
             visibleTrades.sortedByDescending { it.day }.forEach { trade ->
                 key(week, selectedDay, ui.restoreCount, trade.quickTrade != null, trade.id) {
-                    WeeklyTradeCard(journal, trade, zone)
+                    WeeklyTradeCard(journal, ui, trade, zone)
                 }
             }
         }
@@ -95,7 +95,7 @@ internal fun WeeklyJournal(journal: Journal, ui: UiState) {
 }
 
 @Composable
-private fun WeeklyTradeCard(journal: Journal, trade: ReviewTrade, zone: ZoneId) {
+private fun WeeklyTradeCard(journal: Journal, ui: UiState, trade: ReviewTrade, zone: ZoneId) {
     var expanded by remember { mutableStateOf(false) }
     val toggleLabel = if (expanded) "Hide details" else "Show details"
     OutlinedCard(Modifier.fillMaxWidth()) {
@@ -115,16 +115,18 @@ private fun WeeklyTradeCard(journal: Journal, trade: ReviewTrade, zone: ZoneId) 
             Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 trade.quickTrade?.let { record ->
                     QuickTradeFacts(record)
-                    if (record.hasPicture) QuickTradeScreenshot(journal, record)
+                    if (record.hasPicture) QuickTradeScreenshot(journal, ui, record)
                 }
-                trade.plannedTrade?.let { PlannedTradeFacts(journal, it, zone) }
+                trade.plannedTrade?.let { PlannedTradeFacts(journal, ui, it, zone) }
             }
         }
     }
 }
 
 @Composable
-internal fun QuickTradeScreenshot(journal: Journal, record: LoggedTrade) {
+internal fun QuickTradeScreenshot(journal: Journal, ui: UiState, record: LoggedTrade) {
+    val trade = record.trade
+    TradeScreenshotHeader(journal, ui, TradeKey(TradeWorkflow.Quick, record.id), trade.pair, trade.direction, trade.closed)
     val attachment by produceState<Result<ImageBitmap?>?>(null, journal, record.id) {
         value = try {
             Result.success(loadTradePicture(journal, record))
@@ -143,7 +145,7 @@ internal fun QuickTradeScreenshot(journal: Journal, record: LoggedTrade) {
 }
 
 @Composable
-private fun PlannedTradeFacts(journal: Journal, trade: Trade, zone: ZoneId) {
+private fun PlannedTradeFacts(journal: Journal, ui: UiState, trade: Trade, zone: ZoneId) {
     val plan = trade.plan
     trade.closed?.let { Text("Closed ${closeTimeFormat.format(it.atZone(zone))}") }
     Text("Planned entry ${plan.entry.display()} · Stop ${plan.stop.display()}")
@@ -152,7 +154,7 @@ private fun PlannedTradeFacts(journal: Journal, trade: Trade, zone: ZoneId) {
     trade.funding?.let { Text("Funding ${it.display()} USDT") }
     trade.realizedR?.let { Text("Realized R ${it.display()}") }
     Text("Quantity ${trade.entered.display()} BTC · Total fees ${trade.totalFees.display()} USDT")
-    PlannedTradeReviewDetails(journal, trade)
+    PlannedTradeReviewDetails(journal, ui, trade)
     Text("Original plan", style = MaterialTheme.typography.titleMedium)
     PlanLines(plan)
     TradeFills(trade)

@@ -66,7 +66,7 @@ internal fun ClosedAtPicker(
             val initial = remember { value ?: LocalDateTime.now().truncatedTo(ChronoUnit.MINUTES) }
             CalendarDateDialog(initial.toLocalDate(), onDismiss = { dialog = null }) { date ->
                 onChange(LocalDateTime.of(date, initial.toLocalTime()))
-                dialog = null
+                dialog = CloseTimeDialog.Clock
             }
         }
         CloseTimeDialog.Clock -> {

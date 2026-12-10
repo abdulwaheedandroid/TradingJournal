@@ -196,7 +196,7 @@ internal data class PlannedExecution(val entry: Fill, val exit: Fill, val fundin
 
 data class PlannedTradeDetails(
     val strategyId: Long, val strategy: String, val timeframeId: Long, val timeframe: String,
-    val feedback: String, val hasPicture: Boolean
+    val feedback: String, val hasPicture: Boolean, val candlePattern: String? = null
 )
 
 data class Trade(

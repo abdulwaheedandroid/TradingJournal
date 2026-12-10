@@ -21,6 +21,11 @@ internal class UiState(private val journal: Journal, private val scope: Coroutin
     val equity get() = snapshot.equity
     val equityEvents get() = snapshot.equityEvents
     val quickTrades get() = snapshot.quickTrades
+    val candlePatterns get() = snapshot.candlePatterns
+    val allCandlePatterns get() =
+        (commonCandlePatterns + candlePatterns + reasons.flatMap { it.candlePatterns } +
+            quickTrades.mapNotNull { it.candlePattern } + trades.mapNotNull { it.details?.candlePattern })
+            .distinctBy { it.lowercase() }.sortedBy { it.lowercase() }
     val timeframes get() = snapshot.timeframes
     val weeklyReviews get() = snapshot.weeklyReviews
     val pairs get() = snapshot.pairs

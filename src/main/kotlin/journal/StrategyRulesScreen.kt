@@ -68,7 +68,7 @@ internal fun StrategyRulesScreen(journal: Journal, ui: UiState) {
                     }
                     OutlinedButton(onClick = { rules = rules + RuleDraft("") }) { Text("Add rule") }
                     HorizontalDivider()
-                    CandleRuleEditor(patterns) { patterns = it }
+                    CandleRuleEditor(patterns, ui.candlePatterns) { patterns = it }
                     if (patterns.isNotEmpty()) RulePictureButtons(ui, candlePicture) { candlePicture = it }
                 }
             }
@@ -276,7 +276,7 @@ private fun RulePictureButtons(ui: UiState, picture: RulePicture?, update: (Rule
 }
 
 @Composable
-private fun RuleReferenceCard(journal: Journal, strategyId: Long, heading: String, picture: RulePicture, revision: Int) {
+internal fun RuleReferenceCard(journal: Journal, strategyId: Long, heading: String, picture: RulePicture, revision: Int = 0) {
     val image by produceState<Result<ImageBitmap?>?>(null, journal, strategyId, picture, revision) {
         value = try {
             Result.success(withContext(journalIo) {
@@ -306,9 +306,9 @@ private fun RuleReferenceCard(journal: Journal, strategyId: Long, heading: Strin
 }
 
 @Composable
-private fun CandleRuleEditor(patterns: List<String>, update: (List<String>) -> Unit) {
+private fun CandleRuleEditor(patterns: List<String>, catalog: List<String>, update: (List<String>) -> Unit) {
     var adding by remember { mutableStateOf(false) }
-    val options = candleOptions(patterns)
+    val options = candleOptions(catalog + patterns)
     Text("Candle confirmation (optional)", style = MaterialTheme.typography.titleMedium)
     if (patterns.isNotEmpty()) {
         PatternLabels(patterns, onRemove = { pattern -> update(patterns - pattern) })

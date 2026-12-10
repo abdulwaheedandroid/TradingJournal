@@ -267,7 +267,7 @@ internal fun <T> Choice(
                 Modifier.width(280.dp).heightIn(max = 300.dp).verticalScroll(rememberScrollState())
             Column(listModifier) {
                 if (matches.isEmpty() && search.isNotBlank()) {
-                    Text("No matching strategies", Modifier.padding(12.dp), style = MaterialTheme.typography.bodyMedium)
+                    Text("No matching options", Modifier.padding(12.dp), style = MaterialTheme.typography.bodyMedium)
                 }
                 matches.forEachIndexed { index, item ->
                     if (separateItems && index > 0) HorizontalDivider()
@@ -291,16 +291,28 @@ private fun Dashboard(journal: Journal, ui: UiState) {
     var timestamp by remember { mutableStateOf("") }
     var filter by remember(ui.restoreCount) { mutableStateOf(DashboardTradeFilter()) }
     val rows = remember(ui.trades, ui.quickTrades, ui.pairs) { dashboardRows(ui) }
-    val visibleTrades = remember(rows, filter) { rows.filter { filter.matches(it.pairId, it.strategyId) } }
+    val visibleTrades = remember(rows, filter) { rows.filter { filter.matches(it.pairId, it.strategyId, it.candlePattern, it.timeframe) } }
     val outcomes = remember(visibleTrades) { dashboardOutcomes(visibleTrades.mapNotNull { it.pnl }) }
+    val outcomesByDirection = remember(visibleTrades) { dashboardOutcomesByDirection(visibleTrades) }
+    val rewards = remember(visibleTrades) {
+        highestRewardsByCurrency(visibleTrades.mapNotNull { row -> row.pnl?.let { row.quote to DashboardReward(it, row.risk) } })
+    }
     val series = remember(ui.equity, ui.equityEvents, filter) {
         if (filter.active) equitySeries(ui.equity.firstOrNull()?.equity, ui.equityEvents, filter) else ui.equity
     }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(16.dp)) {
-        Heading("Dashboard")
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically) {
+            Heading("Dashboard")
+            OutlinedButton(enabled = !ui.busy, onClick = {
+                ui.action("Dashboard refreshed.") { ui.refresh() }
+            }) { Text("Refresh") }
+        }
         DashboardTradeControls(journal, ui, filter) { filter = it }
-        DashboardWinRate(outcomes)
+        DashboardWinRate(visibleTrades.size, outcomes, rewards)
+        DashboardDirectionWinRates(outcomesByDirection)
+        DashboardWinningStrategy(journal, ui, visibleTrades)
         if (series.isEmpty()) {
             Text("Save your futures account equity in Settings to start the realized equity graph.")
             Button(onClick = { ui.screen = Screen.Settings }) { Text("Open Settings") }
@@ -320,7 +332,7 @@ private fun Dashboard(journal: Journal, ui: UiState) {
                 style = MaterialTheme.typography.bodySmall)
         }
         HorizontalDivider()
-        DashboardTrades(ui, visibleTrades, hasTrades = rows.isNotEmpty())
+        DashboardTrades(journal, ui, visibleTrades, hasTrades = rows.isNotEmpty())
         if (series.isNotEmpty()) {
             HorizontalDivider()
             Text("Record a deposit or withdrawal", style = MaterialTheme.typography.titleMedium)
@@ -343,11 +355,19 @@ private fun Dashboard(journal: Journal, ui: UiState) {
 }
 
 @Composable
-private fun DashboardWinRate(outcomes: DashboardOutcomes) {
+private fun DashboardWinRate(totalTrades: Int, outcomes: DashboardOutcomes, rewards: Map<String, DashboardReward>) {
     val colors = MaterialTheme.colorScheme
     OutlinedCard(Modifier.fillMaxWidth()) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 14.dp),
             horizontalArrangement = Arrangement.spacedBy(24.dp), verticalAlignment = Alignment.CenterVertically) {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text("Total trades", style = MaterialTheme.typography.labelLarge, color = colors.onSurfaceVariant)
+                Text(totalTrades.toString(), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+                if (totalTrades != outcomes.closed) {
+                    Text("${outcomes.closed} closed", style = MaterialTheme.typography.labelMedium,
+                        color = colors.onSurfaceVariant)
+                }
+            }
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text("Win rate", style = MaterialTheme.typography.labelLarge, color = colors.onSurfaceVariant)
                 Text(outcomes.winRate?.let { "${it.display()}%" } ?: "—",
@@ -380,6 +400,39 @@ private fun DashboardWinRate(outcomes: DashboardOutcomes) {
                         Text("${outcomes.breakEven} break-even", color = BreakEvenColor,
                             style = MaterialTheme.typography.labelMedium)
                     }
+                }
+            }
+            Spacer(Modifier.weight(1f))
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text("Highest reward", style = MaterialTheme.typography.labelLarge, color = colors.onSurfaceVariant)
+                if (rewards.isEmpty()) {
+                    Text("No winning trades", style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
+                } else {
+                    rewards.forEach { (currency, result) ->
+                        Text("${result.netReward.display()} $currency net", style = MaterialTheme.typography.titleLarge,
+                            color = WinColor, fontWeight = FontWeight.Bold)
+                        Text("Risk at stop · ${result.risk?.let { "${it.display()} $currency" } ?: "Unavailable"}",
+                            style = MaterialTheme.typography.labelMedium)
+                        Text("Risk to reward · ${result.rewardPerRisk?.let { "1:${it.display()}" } ?: "Unavailable"}",
+                            style = MaterialTheme.typography.labelMedium)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DashboardDirectionWinRates(outcomes: Map<Direction, DashboardOutcomes>) {
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+        outcomes.forEach { (direction, result) ->
+            OutlinedCard(Modifier.weight(1f)) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text("${direction.name} win rate", style = MaterialTheme.typography.titleMedium)
+                    Text(result.winRate?.let { "${it.display()}%" } ?: "—",
+                        style = MaterialTheme.typography.headlineSmall, color = MaterialTheme.colorScheme.primary)
+                    Text(if (result.closed == 0) "No closed trades" else "${result.wins} of ${result.closed} closed trades won",
+                        style = MaterialTheme.typography.bodySmall)
                 }
             }
         }
@@ -641,17 +694,27 @@ private fun History(journal: Journal, ui: UiState) {
 @Composable
 private fun QuickTradeHistoryDetail(journal: Journal, ui: UiState, record: LoggedTrade) {
     val trade = record.trade
+    var editing by remember { mutableStateOf(false) }
+    var pictureRevision by remember { mutableIntStateOf(0) }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(10.dp)) {
         BackToTradeHistory(ui)
         Heading("${tradeTitle(ui, TradeKey(TradeWorkflow.Quick, record.id))} · ${trade.pair} · ${trade.direction} · ${trade.pnl.tradeOutcome}")
         OutlinedCard(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Trade details", style = MaterialTheme.typography.titleMedium)
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Text("Trade details", style = MaterialTheme.typography.titleMedium)
+                    TextButton(onClick = { editing = true }) { Text("Edit trade details") }
+                }
                 QuickTradeFacts(record)
-                if (record.hasPicture) QuickTradeScreenshot(journal, record)
+                if (record.hasPicture) key(pictureRevision) { QuickTradeScreenshot(journal, ui, record) }
             }
         }
+    }
+    if (editing) QuickTradeForm(journal, ui, record) {
+        editing = false
+        pictureRevision++
     }
 }
 

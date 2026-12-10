@@ -9,6 +9,7 @@ import androidx.room.Index
 import androidx.room.Insert
 import androidx.room.PrimaryKey
 import androidx.room.Query
+import androidx.room.Update
 import androidx.room.RoomDatabase
 import androidx.room.migration.Migration
 import androidx.sqlite.SQLiteConnection
@@ -30,7 +31,10 @@ internal const val REQUIRED_RULE_VERSION = 14
 internal const val STRATEGY_NOTES_VERSION = 15
 internal const val PLANNED_TRADE_DETAILS_VERSION = 16
 internal const val TRADE_NUMBER_VERSION = 17
-internal const val JOURNAL_VERSION = TRADE_NUMBER_VERSION
+internal const val TRADE_CANDLE_VERSION = 18
+internal const val PLANNED_CANDLE_VERSION = 19
+internal const val CANDLE_CATALOG_VERSION = 20
+internal const val JOURNAL_VERSION = CANDLE_CATALOG_VERSION
 internal const val QUICK_TRADE_COLUMNS = "id,pair,direction,entry,stop,target,exit,quantity,fees,reason,closed,pnl,picture"
 internal const val PAIR_COLUMNS = "id,name,archived"
 
@@ -99,6 +103,9 @@ internal interface JournalDao {
     @Insert
     suspend fun saveQuickTrade(row: QuickTradeRow): Long
 
+    @Update
+    suspend fun updateQuickTrade(row: QuickTradeRow): Int
+
     @Query("SELECT data FROM settings WHERE id = 1")
     suspend fun settings(): String?
 
@@ -116,7 +123,7 @@ internal interface JournalDao {
     entities = [SettingsRow::class, TradeRow::class, FillRow::class, TransferRow::class,
         QuickTradeRow::class, TradingPairRow::class, TradingReasonRow::class, TradingTimeframeRow::class,
         WeeklyReviewRow::class, StrategyRulePictureRow::class, RequiredRuleRow::class, PlannedTradeDetailsRow::class,
-        TradeNumberRow::class],
+        TradeNumberRow::class, CandlePatternRow::class],
     version = JOURNAL_VERSION
 )
 internal abstract class JournalDatabase : RoomDatabase() {
@@ -156,7 +163,8 @@ internal data class QuickTradeRow(
     @ColumnInfo(name = "pair_id") val pairId: Long,
     @ColumnInfo(defaultValue = "''") val feedback: String,
     @ColumnInfo(name = "reason_id") val reasonId: Long,
-    @ColumnInfo(name = "timeframe_id") val timeframeId: Long?
+    @ColumnInfo(name = "timeframe_id") val timeframeId: Long?,
+    @ColumnInfo(name = "candle_pattern") val candlePattern: String?
 )
 
 @Entity(tableName = "trading_reasons", indices = [Index(value = ["name"], unique = true)])
@@ -201,7 +209,8 @@ internal data class PlannedTradeDetailsRow(
     @ColumnInfo(name = "strategy_id") val strategyId: Long,
     @ColumnInfo(name = "timeframe_id") val timeframeId: Long,
     val feedback: String,
-    val picture: ByteArray?
+    val picture: ByteArray?,
+    @ColumnInfo(name = "candle_pattern") val candlePattern: String?
 )
 
 @Entity(
@@ -217,6 +226,27 @@ internal data class TradeNumberRow(
     @ColumnInfo(name = "planned_id") val plannedId: Long?,
     @ColumnInfo(name = "quick_id") val quickId: Long?
 )
+
+@Entity(tableName = "candle_pattern_catalog")
+internal data class CandlePatternRow(@PrimaryKey val name: String)
+
+internal val addCandlePatternCatalog = object : Migration(PLANNED_CANDLE_VERSION, CANDLE_CATALOG_VERSION) {
+    override fun migrate(connection: SQLiteConnection) {
+        connection.execSQL("CREATE TABLE candle_pattern_catalog (name TEXT PRIMARY KEY NOT NULL)")
+    }
+}
+
+internal val addPlannedCandlePattern = object : Migration(TRADE_CANDLE_VERSION, PLANNED_CANDLE_VERSION) {
+    override fun migrate(connection: SQLiteConnection) {
+        connection.execSQL("ALTER TABLE planned_trade_details ADD COLUMN candle_pattern TEXT")
+    }
+}
+
+internal val addTradeCandlePattern = object : Migration(TRADE_NUMBER_VERSION, TRADE_CANDLE_VERSION) {
+    override fun migrate(connection: SQLiteConnection) {
+        connection.execSQL("ALTER TABLE quick_trades ADD COLUMN candle_pattern TEXT")
+    }
+}
 
 internal val addTradeNumbers = object : Migration(PLANNED_TRADE_DETAILS_VERSION, TRADE_NUMBER_VERSION) {
     override fun migrate(connection: SQLiteConnection) {

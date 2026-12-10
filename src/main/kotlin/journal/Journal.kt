@@ -38,7 +38,8 @@ internal data class JournalSnapshot(
     val weeklyReviews: Map<LocalDate, String> = emptyMap(),
     val requiredRules: List<RequiredRule> = emptyList(),
     val tradeNumbers: Map<TradeKey, Long> = emptyMap(),
-    val equityEvents: List<EquityEvent> = emptyList()
+    val equityEvents: List<EquityEvent> = emptyList(),
+    val candlePatterns: List<String> = emptyList()
 )
 
 class Journal(private val path: Path, private val clock: Clock = Clock.systemUTC()) : AutoCloseable {
@@ -57,7 +58,7 @@ class Journal(private val path: Path, private val clock: Clock = Clock.systemUTC
             .addMigrations(migrateJournalToRoom, addQuickTrades, addTradingPairs, addTradingReasons,
                 addTradeFeedback, addTradingReasonIds, addTradingTimeframes, addWeeklyReviews, addSharedStrategies,
                 addCandleRules, addStrategyRulePictures, addRequiredStrategyRules, addStrategyNotes, addPlannedTradeDetails,
-                addTradeNumbers)
+                addTradeNumbers, addTradeCandlePattern, addPlannedCandlePattern, addCandlePatternCatalog)
             .addCallback(object : RoomDatabase.Callback() {
                 override fun onCreate(connection: SQLiteConnection) {
                     connection.execSQL("INSERT INTO trading_pairs(name,archived) VALUES ('BTC/USDT',0)")
@@ -116,8 +117,24 @@ class Journal(private val path: Path, private val clock: Clock = Clock.systemUTC
         val currentSettings = settings(db)
         val events = equityEvents(db)
         JournalSnapshot(currentSettings, trades(db), equitySeries(currentSettings?.get(Setting.Opening), events),
-            quickTrades(db), pairs(db), reasons(db), timeframes(db), weeklyReviews(db), requiredRules(db), tradeNumbers(db), events)
+            quickTrades(db), pairs(db), reasons(db), timeframes(db), weeklyReviews(db), requiredRules(db), tradeNumbers(db), events, candlePatternCatalog(db))
     }
+
+    internal fun addCandlePattern(value: String) = write { db ->
+        val name = value.trim()
+        require(name.isNotEmpty() && name.lines().size == 1) { "Enter a candlestick pattern name." }
+        require((commonCandlePatterns + candlePatternCatalog(db)).none { it.equals(name, ignoreCase = true) }) {
+            "That candlestick pattern already exists."
+        }
+        db.exec("INSERT INTO candle_pattern_catalog(name) VALUES (?)", name)
+    }
+
+    private suspend fun candlePatternCatalog(db: Transactor, schema: String = "main"): List<String> =
+        db.query("SELECT name FROM $schema.candle_pattern_catalog ORDER BY name COLLATE NOCASE, name") {
+            getText(0).also { name ->
+                require(name.isNotBlank() && name.lines().size == 1) { "Invalid candlestick pattern name." }
+            }
+        }
 
     private suspend fun tradeNumbers(db: Transactor, schema: String = "main"): Map<TradeKey, Long> =
         db.query("SELECT number,planned_id,quick_id FROM $schema.trade_numbers") {
@@ -218,25 +235,39 @@ class Journal(private val path: Path, private val clock: Clock = Clock.systemUTC
     }
 
     internal fun saveQuickTrade(
-        pairId: Long, reasonId: Long, trade: QuickTrade, picture: ByteArray?, timeframeId: Long?
+        pairId: Long, reasonId: Long, trade: QuickTrade, picture: ByteArray?, timeframeId: Long?, candlePattern: String?, editId: Long? = null
     ): Long = write { db ->
-        require(timeframeId != null && timeframes(db).any { it.id == timeframeId && !it.archived }) {
+        val existing = editId?.let { id ->
+            requireNotNull(quickTrades(db, id = id).singleOrNull()) { "This trade no longer exists." }
+        }
+        require(if (timeframeId == null) existing != null && existing.timeframe == null else
+            timeframes(db).any { it.id == timeframeId && (!it.archived || it.name == existing?.timeframe) }) {
             "Select a current active timeframe."
         }
-        require(picture != null && picture.size in 1..MAX_TRADE_PICTURE_BYTES) { "Attach a picture up to 10 MB." }
+        require(if (picture == null) existing != null else picture.size in 1..MAX_TRADE_PICTURE_BYTES) { "Attach a picture up to 10 MB." }
         val pair = pairs(db).firstOrNull { it.id == pairId }
-        require(pair != null && !pair.archived) { "Select a current active trading pair." }
+        require(pair != null && (!pair.archived || existing?.pairId == pairId)) { "Select a current active trading pair." }
         require(pair.name.substringAfter('/') == trade.quote) { "The pair's quote currency changed. Review the trade amounts." }
         val reason = requireNotNull(reasons(db).firstOrNull { it.id == reasonId }) { "Select a current saved trading strategy." }
-        val id = database.journalDao().saveQuickTrade(QuickTradeRow(
+        val pattern = candlePattern?.trim()?.takeIf { it.isNotEmpty() }
+        require(if (pattern == null) existing != null && existing.candlePattern == null else pattern.lines().size == 1) { "Select a candlestick pattern." }
+        val row = QuickTradeRow(
+            id = editId ?: 0L,
             pair = pair.name, direction = trade.direction.name, entry = trade.entry.toString(),
             stop = trade.stop.toString(), target = trade.target.toString(), exit = trade.exit.toString(),
             quantity = trade.quantity.toString(), fees = trade.fees.toString(), reason = reason.name,
-            closed = trade.closed.toString(), pnl = trade.pnl.toString(), picture = picture, pairId = pairId,
-            feedback = trade.feedback, reasonId = reasonId, timeframeId = timeframeId
-        ))
-        db.exec("INSERT INTO trade_numbers(quick_id) VALUES (?)", id)
-        id
+            closed = trade.closed.toString(), pnl = trade.pnl.toString(), picture = picture ?: editId?.let { quickTradePicture(db, it) }, pairId = pairId,
+            feedback = trade.feedback, reasonId = reasonId, timeframeId = timeframeId, candlePattern = pattern
+        )
+        val dao = database.journalDao()
+        if (editId != null) {
+            check(dao.updateQuickTrade(row) == 1) { "This trade no longer exists." }
+            editId
+        } else {
+            val id = dao.saveQuickTrade(row)
+            db.exec("INSERT INTO trade_numbers(quick_id) VALUES (?)", id)
+            id
+        }
     }
 
     internal fun addTimeframe(value: String): TradingTimeframe = write { db ->
@@ -350,12 +381,13 @@ class Journal(private val path: Path, private val clock: Clock = Clock.systemUTC
             TradingPair(getLong(0), name, archived == 1L)
         }
 
-    internal fun quickTradePicture(id: Long): ByteArray? = read { db ->
+    internal fun quickTradePicture(id: Long): ByteArray? = read { quickTradePicture(it, id) }
+
+    private suspend fun quickTradePicture(db: Transactor, id: Long): ByteArray? =
         db.query("SELECT picture FROM quick_trades WHERE id=?", id) { if (isNull(0)) null else getBlob(0) }
             .singleOrNull()
-    }
 
-    private suspend fun quickTrades(db: Transactor, schema: String = "main", version: Int = JOURNAL_VERSION): List<LoggedTrade> =
+    private suspend fun quickTrades(db: Transactor, schema: String = "main", version: Int = JOURNAL_VERSION, id: Long? = null): List<LoggedTrade> =
         db.query("""
             SELECT id,pair,direction,entry,stop,target,exit,quantity,fees,reason,closed,pnl,
                 picture IS NOT NULL AS has_picture, ${if (version >= TRADE_FEEDBACK_VERSION) "feedback" else "'' AS feedback"},
@@ -364,9 +396,10 @@ class Journal(private val path: Path, private val clock: Clock = Clock.systemUTC
                 ${if (version >= REASON_ID_VERSION) "reason_id, (SELECT name FROM $schema.trading_reasons WHERE id=quick_trades.reason_id)"
                     else "0 AS reason_id, reason"} AS reason_name,
                 ${if (version >= TIMEFRAME_VERSION) "(SELECT name FROM $schema.trading_timeframes WHERE id=quick_trades.timeframe_id)"
-                    else "NULL"} AS timeframe_name
-            FROM $schema.quick_trades ORDER BY id DESC
-        """.trimIndent()) {
+                    else "NULL"} AS timeframe_name,
+                ${if (version >= TRADE_CANDLE_VERSION) "candle_pattern" else "NULL"} AS candle_pattern
+            FROM $schema.quick_trades ${if (id == null) "" else "WHERE id=?"} ORDER BY id DESC
+        """.trimIndent(), *listOfNotNull(id).toTypedArray()) {
             val originalPair = getString("pair")
             val catalogName = getString("catalog_name")
             check(originalPair.substringAfter('/') == catalogName.substringAfter('/')) {
@@ -379,7 +412,7 @@ class Journal(private val path: Path, private val clock: Clock = Clock.systemUTC
             )
             check(trade.pnl.compareTo(amount("pnl")) == 0) { "Invalid P&L for quick trade #${getLong("id")}." }
             LoggedTrade(getLong("id"), trade, getLong("has_picture") != 0L, getLong("pair_id"), getLong("reason_id"),
-                nullableText("timeframe_name"))
+                nullableText("timeframe_name"), nullableText("candle_pattern"))
         }
 
     private suspend fun trades(
@@ -395,13 +428,14 @@ class Journal(private val path: Path, private val clock: Clock = Clock.systemUTC
         val details = if (version >= PLANNED_TRADE_DETAILS_VERSION) {
             val where = if (id == null) "" else " WHERE d.trade_id=?"
             db.query("""
-                SELECT d.trade_id, d.strategy_id, s.name, d.timeframe_id, f.name, d.feedback, d.picture IS NOT NULL
+                SELECT d.trade_id, d.strategy_id, s.name, d.timeframe_id, f.name, d.feedback, d.picture IS NOT NULL,
+                    ${if (version >= PLANNED_CANDLE_VERSION) "d.candle_pattern" else "NULL"}
                 FROM $schema.planned_trade_details d
                 LEFT JOIN $schema.trading_reasons s ON s.id=d.strategy_id
                 LEFT JOIN $schema.trading_timeframes f ON f.id=d.timeframe_id$where
             """.trimIndent(), *args) {
                 require(!isNull(2) && !isNull(4)) { "A planned trade has an unknown strategy or timeframe." }
-                getLong(0) to PlannedTradeDetails(getLong(1), getText(2), getLong(3), getText(4), getText(5), getLong(6) != 0L)
+                getLong(0) to PlannedTradeDetails(getLong(1), getText(2), getLong(3), getText(4), getText(5), getLong(6) != 0L, if (isNull(7)) null else getText(7))
             }.toMap()
         } else emptyMap()
         return db.query("SELECT * FROM $schema.trades$predicate ORDER BY id DESC", *args) {
@@ -425,10 +459,12 @@ class Journal(private val path: Path, private val clock: Clock = Clock.systemUTC
 
     internal fun savePlannedTradeDetails(
         tradeId: Long, strategyId: Long, timeframeId: Long, feedback: String, picture: ByteArray?,
-        execution: PlannedExecution? = null
+        execution: PlannedExecution? = null, candlePattern: String? = null
     ) = write { db ->
         val plan = trade(db, tradeId)
         val previous = plan.details
+        val pattern = candlePattern?.trim() ?: previous?.candlePattern.orEmpty()
+        require(pattern.lines().size == 1) { "Select a single candlestick pattern." }
         if (execution != null) {
             require(plan.status == Status.Planned && plan.fills.isEmpty()) {
                 "This trade already has execution activity. Use its recorded fills to close it."
@@ -442,14 +478,14 @@ class Journal(private val path: Path, private val clock: Clock = Clock.systemUTC
             "Attach a PNG or JPEG screenshot up to 10 MB."
         }
         if (picture == null) {
-            db.exec("UPDATE planned_trade_details SET strategy_id=?,timeframe_id=?,feedback=? WHERE trade_id=?",
-                strategyId, timeframeId, feedback, tradeId)
+            db.exec("UPDATE planned_trade_details SET strategy_id=?,timeframe_id=?,feedback=?,candle_pattern=NULLIF(?, '') WHERE trade_id=?",
+                strategyId, timeframeId, feedback, pattern, tradeId)
         } else {
             db.exec("""
-                INSERT INTO planned_trade_details(trade_id,strategy_id,timeframe_id,feedback,picture) VALUES (?,?,?,?,?)
+                INSERT INTO planned_trade_details(trade_id,strategy_id,timeframe_id,feedback,picture,candle_pattern) VALUES (?,?,?,?,?,NULLIF(?, ''))
                 ON CONFLICT(trade_id) DO UPDATE SET strategy_id=excluded.strategy_id, timeframe_id=excluded.timeframe_id,
-                    feedback=excluded.feedback, picture=excluded.picture
-            """.trimIndent(), tradeId, strategyId, timeframeId, feedback, picture)
+                    feedback=excluded.feedback, picture=excluded.picture, candle_pattern=excluded.candle_pattern
+            """.trimIndent(), tradeId, strategyId, timeframeId, feedback, picture, pattern)
         }
         if (execution != null) {
             insertFill(db, tradeId, execution.entry)
@@ -458,11 +494,12 @@ class Journal(private val path: Path, private val clock: Clock = Clock.systemUTC
         }
     }
 
-    internal fun plannedTradePicture(tradeId: Long): ByteArray? = read { db ->
+    internal fun plannedTradePicture(tradeId: Long): ByteArray? = read { plannedTradePicture(it, tradeId) }
+
+    private suspend fun plannedTradePicture(db: Transactor, tradeId: Long): ByteArray? =
         db.query("SELECT picture FROM planned_trade_details WHERE trade_id=?", tradeId) {
             if (isNull(0)) null else getBlob(0)
         }.singleOrNull()
-    }
 
     fun saveNotes(id: Long, notes: String) = runBlocking {
         require(database.journalDao().saveNotes(id, notes) == 1) { "Trade no longer exists." }
@@ -472,6 +509,16 @@ class Journal(private val path: Path, private val clock: Clock = Clock.systemUTC
         require(database.journalDao().cancel(id) == 1) {
             "Only planned trades can be cancelled."
         }
+    }
+
+    fun deletePlannedTrade(id: Long) = write { db ->
+        val planned = trade(db, id)
+        require(planned.status == Status.Planned && planned.fills.isEmpty()) {
+            "Only unexecuted planned trades can be deleted."
+        }
+        db.exec("DELETE FROM planned_trade_details WHERE trade_id=?", id)
+        db.exec("DELETE FROM trade_numbers WHERE planned_id=?", id)
+        db.exec("DELETE FROM trades WHERE id=?", id)
     }
 
     fun addFill(id: Long, fill: Fill) = write { db ->
@@ -521,15 +568,19 @@ class Journal(private val path: Path, private val clock: Clock = Clock.systemUTC
 
     private suspend fun equityEvents(db: Transactor): List<EquityEvent> =
         db.query("""
-            SELECT time, amount, 0 AS trading, id, NULL AS pair_id, NULL AS strategy_id FROM transfers
+            SELECT time, amount, 0 AS trading, id, NULL AS pair_id, NULL AS strategy_id, NULL AS candle_pattern, NULL AS timeframe FROM transfers
             UNION ALL
-            SELECT t.closed, t.pnl, 1, t.id, (SELECT id FROM trading_pairs WHERE name='BTC/USDT'), d.strategy_id
+            SELECT t.closed, t.pnl, 1, t.id, (SELECT id FROM trading_pairs WHERE name='BTC/USDT'), d.strategy_id, d.candle_pattern,
+                COALESCE((SELECT name FROM trading_timeframes WHERE id=d.timeframe_id), '5m')
             FROM trades t LEFT JOIN planned_trade_details d ON d.trade_id=t.id WHERE t.status='Closed'
-            UNION ALL SELECT closed, pnl, 2, id, pair_id, reason_id FROM quick_trades WHERE pair LIKE '%/USDT'
+            UNION ALL SELECT closed, pnl, 2, id, pair_id, reason_id, candle_pattern,
+                (SELECT name FROM trading_timeframes WHERE id=quick_trades.timeframe_id)
+            FROM quick_trades WHERE pair LIKE '%/USDT'
             ORDER BY trading, id
         """.trimIndent()) {
             EquityEvent(Instant.parse(getText(0)), amount("amount"), getLong("trading") != 0L,
-                if (isNull(4)) null else getLong(4), if (isNull(5)) null else getLong(5))
+                if (isNull(4)) null else getLong(4), if (isNull(5)) null else getLong(5), if (isNull(6)) null else getText(6),
+                if (isNull(7)) null else getText(7))
         }.sortedBy { it.time }
 
     fun backup(target: Path) {
@@ -563,6 +614,7 @@ class Journal(private val path: Path, private val clock: Clock = Clock.systemUTC
     }
 
     private suspend fun restoreRecords(db: Transactor, sourceTables: Map<String, String>) {
+        db.exec("DELETE FROM main.candle_pattern_catalog")
         db.exec("DELETE FROM main.trade_numbers")
         db.exec("DELETE FROM main.planned_trade_details")
         db.exec("DELETE FROM main.required_strategy_rules")
@@ -620,12 +672,13 @@ class Journal(private val path: Path, private val clock: Clock = Clock.systemUTC
         }
         val actualTables = db.query("SELECT name FROM backup.sqlite_master WHERE type='table'") { getText(0) }.toSet()
         val sourceTables = when (version) {
-            TRADE_NUMBER_VERSION, PLANNED_TRADE_DETAILS_VERSION, STRATEGY_NOTES_VERSION, REQUIRED_RULE_VERSION,
+            CANDLE_CATALOG_VERSION, PLANNED_CANDLE_VERSION, TRADE_CANDLE_VERSION, TRADE_NUMBER_VERSION, PLANNED_TRADE_DETAILS_VERSION, STRATEGY_NOTES_VERSION, REQUIRED_RULE_VERSION,
             RULE_PICTURE_VERSION, CANDLE_RULE_VERSION, SHARED_STRATEGY_VERSION,
             WEEKLY_REVIEW_VERSION, TIMEFRAME_VERSION, REASON_ID_VERSION, TRADE_FEEDBACK_VERSION,
             REASON_CATALOG_VERSION, PAIR_CATALOG_VERSION -> journalColumns + listOf(
                 "trading_pairs" to PAIR_COLUMNS,
                 "quick_trades" to when (version) {
+                    CANDLE_CATALOG_VERSION, PLANNED_CANDLE_VERSION, TRADE_CANDLE_VERSION -> "$QUICK_TRADE_COLUMNS,pair_id,feedback,reason_id,timeframe_id,candle_pattern"
                     TRADE_NUMBER_VERSION, PLANNED_TRADE_DETAILS_VERSION, STRATEGY_NOTES_VERSION, REQUIRED_RULE_VERSION,
                     RULE_PICTURE_VERSION, CANDLE_RULE_VERSION, SHARED_STRATEGY_VERSION,
                     WEEKLY_REVIEW_VERSION, TIMEFRAME_VERSION ->
@@ -650,7 +703,11 @@ class Journal(private val path: Path, private val clock: Clock = Clock.systemUTC
             if (version >= TIMEFRAME_VERSION) put("trading_timeframes", "id,name,archived")
             if (version >= RULE_PICTURE_VERSION) put("strategy_rule_pictures", "strategy_id,rule_slot,picture")
             if (version >= REQUIRED_RULE_VERSION) put("required_strategy_rules", "position,rule,picture")
-            if (version >= PLANNED_TRADE_DETAILS_VERSION) put("planned_trade_details", "trade_id,strategy_id,timeframe_id,feedback,picture")
+            if (version >= PLANNED_TRADE_DETAILS_VERSION) {
+                val candleColumn = if (version >= PLANNED_CANDLE_VERSION) ",candle_pattern" else ""
+                put("planned_trade_details", "trade_id,strategy_id,timeframe_id,feedback,picture$candleColumn")
+            }
+            if (version >= CANDLE_CATALOG_VERSION) put("candle_pattern_catalog", "name")
             if (version >= TRADE_NUMBER_VERSION) put("trade_numbers", "number,planned_id,quick_id")
             if (version >= WEEKLY_REVIEW_VERSION) {
                 put("weekly_reviews", "monday,notes")
@@ -676,6 +733,7 @@ class Journal(private val path: Path, private val clock: Clock = Clock.systemUTC
         }
         if (version >= PAIR_CATALOG_VERSION) pairs(db, "backup")
         if (version >= TIMEFRAME_VERSION) timeframes(db, "backup")
+        if (version >= CANDLE_CATALOG_VERSION) candlePatternCatalog(db, "backup")
         if (version >= PLANNED_TRADE_DETAILS_VERSION) {
             require(db.query("""
                 SELECT 1 FROM backup.planned_trade_details
@@ -738,6 +796,29 @@ class Journal(private val path: Path, private val clock: Clock = Clock.systemUTC
                 records.filter { trade -> (trade.closed ?: trade.created).inHistoryDateRange(zone, from, to) },
                 quickRecords.filter { record -> record.trade.closed.inHistoryDateRange(zone, from, to) })
         }
+    }
+
+    internal fun exportTradeArchive(target: Path, selection: Set<TradeKey>) {
+        require(selection.isNotEmpty()) { "No trades to export." }
+        separate(target)
+        writeAtomically(target) { temp ->
+            read { db ->
+                val planned = trades(db).filter { TradeKey(TradeWorkflow.Planned, it.id) in selection }
+                val quick = quickTrades(db).filter { TradeKey(TradeWorkflow.Quick, it.id) in selection }
+                require(planned.size + quick.size == selection.size) { "The trade list changed. Refresh and try again." }
+                writeTradeArchive(temp, planned, quick, tradeNumbers(db)) { key ->
+                    when (key.workflow) {
+                        TradeWorkflow.Planned -> plannedTradePicture(db, key.id)
+                        TradeWorkflow.Quick -> quickTradePicture(db, key.id)
+                    }
+                }
+            }
+        }
+    }
+
+    internal fun saveTradePictureCopy(target: Path, bytes: ByteArray) {
+        separate(target)
+        writeAtomically(target) { Files.write(it, bytes) }
     }
 
     private fun separate(file: Path) {

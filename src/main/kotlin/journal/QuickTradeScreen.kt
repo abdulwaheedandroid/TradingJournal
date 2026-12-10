@@ -23,10 +23,12 @@ import java.math.BigDecimal
 import java.nio.file.Files
 import java.nio.file.Path
 import java.time.Instant
+import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun DashboardTradeControls(
     journal: Journal, ui: UiState, filter: DashboardTradeFilter, onFilterChange: (DashboardTradeFilter) -> Unit
@@ -34,10 +36,16 @@ internal fun DashboardTradeControls(
     var adding by remember { mutableStateOf(false) }
     val selectedPair = ui.pairs.firstOrNull { it.id == filter.pairId }
     val selectedReason = ui.reasons.firstOrNull { it.id == filter.strategyId }
+    val patterns = remember(ui.reasons, ui.quickTrades, ui.trades, ui.candlePatterns) {
+        ui.allCandlePatterns
+    }
+    val timeframes = (ui.timeframes.map { it.name } + ui.trades.map { it.details?.timeframe ?: "5m" })
+        .distinctBy { it.lowercase() }.sortedBy { it.lowercase() }
     val strategyCounts = remember(ui.trades, ui.quickTrades) { strategyTradeCounts(ui.trades, ui.quickTrades) }
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalAlignment = Alignment.CenterVertically) {
-        Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        FlowRow(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Choice("Pair", selectedPair, listOf(null) + ui.pairs, display = { it?.name ?: "All pairs" }) {
                 onFilterChange(filter.copy(pairId = it?.id))
             }
@@ -53,6 +61,14 @@ internal fun DashboardTradeControls(
                     onFilterChange(filter.copy(strategyId = it?.id))
                 }
             }
+            Choice("Candle", filter.candlePattern, listOf(null) + patterns,
+                display = { it ?: "All patterns" }, searchLabel = "Search candlestick patterns") {
+                onFilterChange(filter.copy(candlePattern = it))
+            }
+            Choice("Timeframe", filter.timeframe, listOf(null) + timeframes,
+                display = { it ?: "All timeframes" }) {
+                onFilterChange(filter.copy(timeframe = it))
+            }
         }
         Button(onClick = { adding = true }) { Text("Add Trade") }
     }
@@ -63,14 +79,17 @@ internal fun dashboardRows(ui: UiState): List<DashboardRow> {
     val calculatorPair = ui.pairs.firstOrNull { it.name == "BTC/USDT" }?.id
     return ui.trades.map { trade ->
         val plan = trade.plan
-        DashboardRow(trade.closed ?: trade.created, calculatorPair, trade.details?.strategyId,
-            trade.pnl, TradeKey(TradeWorkflow.Planned, trade.id),
+        DashboardRow(calculatorPair, trade.details?.strategyId, "USDT", trade.riskAtStop(),
+            trade.pnl, trade.details?.candlePattern, trade.details?.timeframe ?: "5m", TradeKey(TradeWorkflow.Planned, trade.id),
+            trade.closed ?: trade.created, plan.direction,
             listOf("BTC/USDT", plan.direction.name,
             plan.entry.display(), plan.stop.display(), plan.target.display(), trade.averageExit?.display() ?: "—",
             trade.pnl?.let { "${it.display()} USDT" } ?: "—", trade.pnl?.tradeOutcome ?: trade.status.name))
     } + ui.quickTrades.map { record ->
         val trade = record.trade
-        DashboardRow(trade.closed, record.pairId, record.reasonId, trade.pnl, TradeKey(TradeWorkflow.Quick, record.id),
+        DashboardRow(record.pairId, record.reasonId, trade.quote, trade.riskAtStop(), trade.pnl,
+            record.candlePattern, record.timeframe, TradeKey(TradeWorkflow.Quick, record.id),
+            trade.closed, trade.direction,
             listOf(trade.pair, trade.direction.name, trade.entry.display(),
             trade.stop.display(), trade.target.display(), trade.exit.display(), "${trade.pnl.display()} ${trade.quote}",
             trade.pnl.tradeOutcome))
@@ -78,16 +97,62 @@ internal fun dashboardRows(ui: UiState): List<DashboardRow> {
 }
 
 @Composable
-internal fun DashboardTrades(ui: UiState, visible: List<DashboardRow>, hasTrades: Boolean) {
-    Text("Trades", style = MaterialTheme.typography.titleLarge)
-    if (visible.isEmpty()) {
-        Text(if (!hasTrades) "No trades recorded yet." else "No trades match these filters.")
+internal fun DashboardTrades(journal: Journal, ui: UiState, visible: List<DashboardRow>, hasTrades: Boolean) {
+    var search by remember(ui.restoreCount) { mutableStateOf("") }
+    var exportFrom by remember(ui.restoreCount) { mutableStateOf<LocalDate?>(null) }
+    var exportTo by remember(ui.restoreCount) { mutableStateOf<LocalDate?>(null) }
+    val number = search.trim().removePrefix("#").trim().toLongOrNull()?.takeIf { it > 0 }
+    val matches = if (search.isBlank()) visible else
+        visible.filter { number != null && ui.tradeNumber(it.key) == number }
+    val start = exportFrom
+    val end = exportTo
+    val datesValid = start == null || end == null || start <= end
+    val selection = remember(matches, start, end) {
+        matches.filter { it.time.inHistoryDateRange(dashboardTradeDate.zone, start, end) }
+            .mapTo(mutableSetOf()) { it.key }
+    }
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalAlignment = Alignment.CenterVertically) {
+        Text("Trades", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
+        Field("Find trade #", search, { search = it }, Modifier.width(164.dp))
+        if (search.isNotEmpty()) TextButton(onClick = { search = "" }) { Text("Clear") }
+        OutlinedButton(enabled = datesValid && selection.isNotEmpty() && !ui.busy, onClick = {
+            ui.action {
+                chooseFile("Export trades with pictures", "Trade-Records.zip")?.let { target ->
+                    withContext(journalIo) { journal.exportTradeArchive(target, selection) }
+                    ui.feedback = "Exported ${selection.size} trade records."
+                }
+            }
+        }) { Text("Export with pictures") }
+    }
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text("Export date range", style = MaterialTheme.typography.labelLarge)
+        HistoryDatePicker("From", start) { exportFrom = it }
+        HistoryDatePicker("To", end) { exportTo = it }
+        if (start != null || end != null) {
+            TextButton(onClick = { exportFrom = null; exportTo = null }) { Text("Clear dates") }
+        }
+    }
+    when {
+        !datesValid -> Text("Choose a From date on or before the To date.", color = MaterialTheme.colorScheme.error)
+        (start != null || end != null) && selection.isEmpty() -> Text("No matching trades in this export date range.")
+        start != null || end != null -> Text("${selection.size} to export", style = MaterialTheme.typography.bodySmall)
+    }
+    if (matches.isEmpty()) {
+        Text(when {
+            search.isNotBlank() && number == null -> "Enter a trade number, such as 12 or #12."
+            !hasTrades -> "No trades recorded yet."
+            number != null -> "Trade #$number does not match the current filters."
+            else -> "No trades match these filters."
+        })
     } else {
-        TradeTableLine(listOf("Pair", "Side", "Entry", "Stop loss", "Take profit", "Actual exit", "Net P&L", "Status"))
+        TradeTableLine(listOf("Trade", "Trade date", "Pair", "Side", "Entry", "Stop loss", "Take profit", "Actual exit", "Net P&L", "Status"))
         HorizontalDivider()
         LazyColumn(Modifier.fillMaxWidth().heightIn(max = 320.dp)) {
-            items(visible.sortedByDescending { it.time }) { row ->
-                TradeTableLine(row.cells, Modifier.clickable { ui.openTrade(row.key) }, tradeOutcomeColor(row.pnl))
+            items(matches.sortedByDescending { ui.tradeNumber(it.key) ?: Long.MIN_VALUE }) { row ->
+                val number = ui.tradeNumber(row.key)?.toString() ?: "—"
+                TradeTableLine(listOf(number, dashboardTradeDate.format(row.time)) + row.cells,
+                    Modifier.clickable { ui.openTrade(row.key) }, tradeOutcomeColor(row.pnl))
                 HorizontalDivider()
             }
         }
@@ -106,6 +171,32 @@ private fun StrategyCountBadge(count: Int) {
     }
 }
 
+@Composable
+internal fun TradeScreenshotHeader(
+    journal: Journal, ui: UiState, key: TradeKey, pair: String, side: Direction, time: Instant
+) {
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically) {
+        Text("Trade screenshot", style = MaterialTheme.typography.titleSmall)
+        TextButton(enabled = !ui.busy, onClick = {
+            val number = ui.tradeNumber(key)
+            ui.action {
+                val bytes = withContext(journalIo) {
+                    when (key.workflow) {
+                        TradeWorkflow.Planned -> journal.plannedTradePicture(key.id)
+                        TradeWorkflow.Quick -> journal.quickTradePicture(key.id)
+                    }
+                } ?: error("The trade screenshot is no longer attached.")
+                val filename = tradePictureFilename(key, number, pair, side, time, bytes)
+                chooseFile("Download trade screenshot", filename)?.let { target ->
+                    withContext(journalIo) { journal.saveTradePictureCopy(target, bytes) }
+                    ui.feedback = "Trade screenshot saved."
+                }
+            }
+        }) { Text("Download picture") }
+    }
+}
+
 internal suspend fun loadTradePicture(journal: Journal, record: LoggedTrade): ImageBitmap? =
     if (record.hasPicture) withContext(journalIo) {
         journal.quickTradePicture(record.id)?.let(::decodePicture)
@@ -119,24 +210,28 @@ internal fun TradeScreenshot(picture: ImageBitmap, description: String = "Trade 
 @Composable
 internal fun QuickTradeFacts(record: LoggedTrade) {
     val trade = record.trade
-    Text("Closed ${trade.closed.atZone(ZoneId.systemDefault()).format(detailTime)}")
-    record.timeframe?.let { Text("Timeframe · $it") }
-    Text("Entry ${trade.entry.display()}   ·   Exit ${trade.exit.display()}")
-    Text("Stop ${trade.stop.display()}   ·   Take profit ${trade.target.display()}")
-    Text("Quantity ${trade.quantity.display()}   ·   Fees ${trade.fees.display()} ${trade.quote}")
-    Text("Net P&L  ${trade.pnl.display()} ${trade.quote}", style = MaterialTheme.typography.titleMedium)
-    Text("Outcome · ${trade.pnl.tradeOutcome}")
-    Text("Trading strategy", style = MaterialTheme.typography.labelLarge)
-    Text(trade.reason)
-    if (trade.feedback.isNotBlank()) {
-        Text("Trade feedback", style = MaterialTheme.typography.labelLarge)
-        Text(trade.feedback)
-    }
+    TradeDetailFields("Prices · ${trade.quote}", listOf(
+        "Actual entry" to trade.entry.display(), "Actual exit" to trade.exit.display(),
+        "Stop loss" to trade.stop.display(), "Take profit" to trade.target.display()
+    ))
+    TradeDetailFields("Execution", listOf(
+        "Quantity" to trade.quantity.display(), "Total fees" to "${trade.fees.display()} ${trade.quote}",
+        "Net P&L" to "${trade.pnl.display()} ${trade.quote}", "Outcome" to trade.pnl.tradeOutcome,
+        "Closed" to trade.closed.atZone(ZoneId.systemDefault()).format(detailTime)
+    ))
+    TradeDetailFields("Setup", buildList {
+        add("Strategy" to trade.reason)
+        record.timeframe?.let { add("Timeframe" to it) }
+        record.candlePattern?.let { add("Candlestick confirmation" to it) }
+    })
+    TradeFeedback(trade.feedback)
 }
 
 private val detailTime = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")
+private val dashboardTradeDate = DateTimeFormatter.ISO_LOCAL_DATE.withZone(ZoneId.systemDefault())
 internal data class DashboardRow(
-    val time: Instant, val pairId: Long?, val strategyId: Long?, val pnl: BigDecimal?, val key: TradeKey,
+    val pairId: Long?, val strategyId: Long?, val quote: String, val risk: BigDecimal?, val pnl: BigDecimal?,
+    val candlePattern: String?, val timeframe: String?, val key: TradeKey, val time: Instant, val direction: Direction,
     val cells: List<String>
 )
 
@@ -145,31 +240,43 @@ private fun TradeTableLine(cells: List<String>, modifier: Modifier = Modifier, c
     Row(modifier.fillMaxWidth().padding(vertical = 8.dp, horizontal = 6.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         cells.forEachIndexed { index, cell ->
-            Text(cell, Modifier.weight(if (index == 0 || index == 6) 1.5f else 1f),
+            val weight = when (index) {
+                0 -> 0.7f
+                1, 2, 8 -> 1.5f
+                else -> 1f
+            }
+            Text(cell, Modifier.weight(weight),
                 color = color, style = MaterialTheme.typography.bodyMedium)
         }
     }
 }
 
 @Composable
-private fun QuickTradeForm(journal: Journal, ui: UiState, close: () -> Unit) {
-    var pairId by remember { mutableStateOf<Long?>(null) }
-    val activePairs = ui.pairs.filterNot { it.archived }
+internal fun QuickTradeForm(journal: Journal, ui: UiState, existing: LoggedTrade? = null, close: () -> Unit) {
+    val saved = existing?.trade
+    val localZone = ZoneId.systemDefault()
+    val savedClose = saved?.closed?.atZone(localZone)?.toLocalDateTime()
+    var pairId by remember { mutableStateOf(existing?.pairId) }
+    val activePairs = ui.pairs.filter { !it.archived || it.id == existing?.pairId }
     val pair = activePairs.firstOrNull { it.id == pairId }
-    var timeframeId by remember { mutableStateOf<Long?>(null) }
-    val activeTimeframes = ui.timeframes.filterNot { it.archived }
+    var timeframeId by remember { mutableStateOf(ui.timeframes.firstOrNull { it.name == existing?.timeframe }?.id) }
+    val activeTimeframes = ui.timeframes.filter { !it.archived || it.name == existing?.timeframe }
     val timeframe = activeTimeframes.firstOrNull { it.id == timeframeId }
-    var direction by remember { mutableStateOf<Direction?>(null) }
-    var entry by remember { mutableStateOf("") }
-    var stop by remember { mutableStateOf("") }
-    var target by remember { mutableStateOf("") }
-    var exit by remember { mutableStateOf("") }
-    var quantity by remember { mutableStateOf("") }
-    var fees by remember { mutableStateOf("") }
-    var reasonId by remember { mutableStateOf<Long?>(null) }
+    var direction by remember { mutableStateOf(saved?.direction) }
+    var entry by remember { mutableStateOf(saved?.entry?.toPlainString().orEmpty()) }
+    var stop by remember { mutableStateOf(saved?.stop?.toPlainString().orEmpty()) }
+    var target by remember { mutableStateOf(saved?.target?.toPlainString().orEmpty()) }
+    var exit by remember { mutableStateOf(saved?.exit?.toPlainString().orEmpty()) }
+    var quantity by remember { mutableStateOf(saved?.quantity?.toPlainString().orEmpty()) }
+    var fees by remember { mutableStateOf(saved?.fees?.toPlainString().orEmpty()) }
+    var reasonId by remember { mutableStateOf(existing?.reasonId) }
     val reason = ui.reasons.firstOrNull { it.id == reasonId }
-    var feedback by remember { mutableStateOf("") }
-    var closedAt by remember { mutableStateOf<LocalDateTime?>(null) }
+    var candleSelection by remember { mutableStateOf(existing?.candlePattern) }
+    val candlePatterns = (listOfNotNull(existing?.candlePattern) + commonCandlePatterns + ui.candlePatterns + reason?.candlePatterns.orEmpty())
+        .distinctBy { it.lowercase() }.sortedBy { it.lowercase() }
+    val candlePattern = candleSelection?.takeIf { it in candlePatterns }
+    var feedback by remember { mutableStateOf(saved?.feedback.orEmpty()) }
+    var closedAt by remember { mutableStateOf(savedClose) }
     var attachment by remember { mutableStateOf<Path?>(null) }
     var formError by remember { mutableStateOf<String?>(null) }
     val outcome = remember(direction, entry, exit, quantity, fees) {
@@ -181,7 +288,7 @@ private fun QuickTradeForm(journal: Journal, ui: UiState, close: () -> Unit) {
         }
     }
 
-    AlertDialog(onDismissRequest = { if (!ui.busy) close() }, title = { Text("Add Trade") },
+    AlertDialog(onDismissRequest = { if (!ui.busy) close() }, title = { Text(if (existing == null) "Add Trade" else "Edit Trade") },
         text = {
             Column(Modifier.heightIn(max = 450.dp).verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -215,12 +322,16 @@ private fun QuickTradeForm(journal: Journal, ui: UiState, close: () -> Unit) {
                         ui.refresh()
                         reasonId = saved.id
                     }, ui = ui)
+                Choice("Candlestick confirmation", candlePattern, candlePatterns,
+                    display = { it ?: "Select pattern" }, searchLabel = "Search candlestick patterns") {
+                    candleSelection = it
+                }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     OutlinedButton(enabled = !ui.busy, onClick = {
                         ui.action(showProgress = false) {
                             chooseFile("Choose PNG or JPEG screenshot")?.let { attachment = it }
                         }
-                    }) { Text(if (attachment == null) "Attach picture (required)" else "Replace picture") }
+                    }) { Text(if (attachment != null || existing?.hasPicture == true) "Replace picture" else if (existing == null) "Attach picture (required)" else "Attach picture") }
                     if (attachment != null) TextButton(onClick = { attachment = null }) { Text("Remove") }
                 }
                 attachment?.let { Text(it.fileName.toString()) }
@@ -237,28 +348,28 @@ private fun QuickTradeForm(journal: Journal, ui: UiState, close: () -> Unit) {
                 val selectedReason = reason
                 formError = when {
                     selectedPair == null -> "Select a trading pair."
-                    selectedTimeframe == null -> "Select a timeframe."
+                    selectedTimeframe == null && existing == null -> "Select a timeframe."
                     selectedSide == null -> "Select Long or Short."
-                    selectedPicture == null -> "Attach a PNG or JPEG screenshot."
+                    selectedPicture == null && existing == null -> "Attach a PNG or JPEG screenshot."
                     selectedReason == null -> "Select a trading strategy."
+                    candlePattern == null && existing == null -> "Select a candlestick confirmation."
                     else -> null
                 }
-                if (selectedPair == null || selectedTimeframe == null || selectedSide == null ||
-                    selectedPicture == null || selectedReason == null) return@Button
+                if (formError != null || selectedPair == null || selectedSide == null || selectedReason == null) return@Button
                 val trade = try {
                     QuickTrade(selectedPair.name, selectedSide, decimal(entry, "entry price"),
                         decimal(stop, "stop loss"), decimal(target, "take profit"), decimal(exit, "actual exit"),
                         decimal(quantity, "quantity"), decimal(fees.ifBlank { "0" }, "fees"),
                         selectedReason.name,
-                        closedAt?.atZone(ZoneId.systemDefault())?.toInstant() ?: Instant.now(), feedback)
+                        (saved?.closed?.takeIf { closedAt == savedClose } ?: closedAt?.atZone(localZone)?.toInstant() ?: Instant.now()), feedback)
                 } catch (invalid: IllegalArgumentException) {
                     formError = invalid.message
                     return@Button
                 }
-                ui.action("Trade recorded.") {
+                ui.action(if (existing == null) "Trade recorded." else "Trade updated.") {
                     withContext(journalIo) {
                         journal.saveQuickTrade(selectedPair.id, selectedReason.id, trade,
-                            readPicture(selectedPicture), selectedTimeframe.id)
+                            selectedPicture?.let(::readPicture), selectedTimeframe?.id, candlePattern, editId = existing?.id)
                     }
                     close()
                     ui.refresh()
@@ -270,11 +381,7 @@ private fun QuickTradeForm(journal: Journal, ui: UiState, close: () -> Unit) {
 internal fun readPicture(path: Path): ByteArray {
     val bytes = Files.newInputStream(path).use { it.readNBytes(MAX_TRADE_PICTURE_BYTES + 1) }
     require(bytes.size in 1..MAX_TRADE_PICTURE_BYTES) { "Choose a PNG or JPEG picture up to 10 MB." }
-    val pngSignature = byteArrayOf(0x89.toByte(), 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a)
-    val isPng = bytes.size >= pngSignature.size && bytes.copyOfRange(0, pngSignature.size).contentEquals(pngSignature)
-    val isJpeg = bytes.size >= 3 && bytes[0] == 0xff.toByte() && bytes[1] == 0xd8.toByte() &&
-        bytes[2] == 0xff.toByte()
-    require(isPng || isJpeg) { "Choose a PNG or JPEG picture." }
+    require(tradePictureExtension(bytes) != null) { "Choose a PNG or JPEG picture." }
     decodePicture(bytes)
     return bytes
 }

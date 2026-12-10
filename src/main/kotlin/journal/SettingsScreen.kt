@@ -18,7 +18,7 @@ import kotlinx.coroutines.launch
 
 private enum class SettingsSection(val label: String) {
     Calculator("Calculator"), Pairs("Trading Pairs"), Timeframes("Timeframes"),
-    Reasons("Trading Strategies"), Database("Database")
+    Reasons("Trading Strategies"), Candles("Candlestick Patterns"), Database("Database")
 }
 
 @Composable
@@ -63,6 +63,7 @@ internal fun SettingsScreen(journal: Journal, ui: UiState) {
                             SettingsSection.Pairs -> TradingPairSettings(journal, ui)
                             SettingsSection.Timeframes -> TradingTimeframeSettings(journal, ui)
                             SettingsSection.Reasons -> TradingReasonSettings(journal, ui)
+                            SettingsSection.Candles -> CandlePatternSettings(journal, ui)
                             SettingsSection.Database -> DatabaseSettings(journal, ui)
                         }
                     }
@@ -75,6 +76,43 @@ internal fun SettingsScreen(journal: Journal, ui: UiState) {
                             ui.refresh()
                         }
                     }) { Text("Save settings") }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CandlePatternSettings(journal: Journal, ui: UiState) {
+    var adding by remember { mutableStateOf(false) }
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically) {
+        Text("Candlestick Patterns", style = MaterialTheme.typography.titleLarge)
+        OutlinedButton(enabled = !adding && !ui.busy, onClick = { adding = true }) { Text("Add pattern") }
+    }
+    if (adding) {
+        CatalogNameForm("Pattern name", saveLabel = "Save pattern", onCancel = { adding = false }) { name ->
+            ui.action("Candlestick pattern added.") {
+                withContext(journalIo) { journal.addCandlePattern(name) }
+                ui.refresh()
+                adding = false
+            }
+        }
+    }
+    val patterns = remember(ui.reasons, ui.quickTrades, ui.trades, ui.candlePatterns) { ui.allCandlePatterns }
+    OutlinedCard(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            patterns.forEachIndexed { index, name ->
+                if (index > 0) HorizontalDivider()
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text(name)
+                    val source = when (name) {
+                        in commonCandlePatterns -> "Built-in"
+                        in ui.candlePatterns -> "Custom"
+                        else -> "From strategies or trades"
+                    }
+                    Text(source, style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
         }

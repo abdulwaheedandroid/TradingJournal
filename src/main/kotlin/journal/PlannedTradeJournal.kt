@@ -18,23 +18,60 @@ import java.time.ZoneId
 @Composable
 internal fun PlannedTradeJournal(journal: Journal, ui: UiState, trade: Trade) {
     var editing by remember { mutableStateOf(false) }
+    var confirmingDelete by remember(trade.id) { mutableStateOf(false) }
     var pictureRevision by remember { mutableIntStateOf(0) }
     OutlinedCard(Modifier.fillMaxWidth()) {
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
                 Text("Trade details", style = MaterialTheme.typography.titleMedium)
-                TextButton(onClick = { editing = true }) {
-                    Text(if (trade.details == null) "Add trade details" else "Edit trade details")
+                Row {
+                    TextButton(onClick = { editing = true }) {
+                        Text(if (trade.details == null) "Add trade details" else "Edit trade details")
+                    }
+                    if (trade.status == Status.Planned && trade.fills.isEmpty()) {
+                        TextButton(enabled = !ui.busy, onClick = { confirmingDelete = true }) {
+                            Text("Delete planned trade", color = MaterialTheme.colorScheme.error)
+                        }
+                    }
                 }
             }
-            Text("BTC/USDT · ${trade.plan.direction.name}")
-            Text("Planned stop loss ${trade.plan.stop.display()} · Take profit ${trade.plan.target.display()}")
-            if (trade.fills.isNotEmpty()) {
-                Text("Actual entry ${trade.averageEntry?.display() ?: "—"} · Actual exit ${trade.averageExit?.display() ?: "—"}")
-                Text("Quantity ${trade.entered.display()} BTC · Total fees ${trade.totalFees.display()} USDT")
-            }
-            PlannedTradeReviewDetails(journal, trade, pictureRevision)
+            TradeDetailFields("Prices · USDT", listOf(
+                "Planned entry" to trade.plan.entry.display(),
+                "Stop loss" to trade.plan.stop.display(),
+                "Take profit" to trade.plan.target.display()
+            ))
+            if (trade.fills.isNotEmpty()) TradeDetailFields("Execution", listOf(
+                "Actual entry · USDT" to (trade.averageEntry?.display() ?: "—"),
+                "Actual exit · USDT" to (trade.averageExit?.display() ?: "—"),
+                "Quantity" to "${trade.entered.display()} BTC",
+                "Total fees" to "${trade.totalFees.display()} USDT"
+            ))
+            PlannedTradeReviewDetails(journal, ui, trade, pictureRevision)
         }
+    }
+    if (confirmingDelete) {
+        AlertDialog(
+            onDismissRequest = { confirmingDelete = false },
+            title = { Text("Delete this planned trade?") },
+            text = { Text("This permanently removes the plan, its notes, and any attached screenshot.") },
+            confirmButton = {
+                Button(
+                    enabled = !ui.busy,
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError),
+                    onClick = {
+                        confirmingDelete = false
+                        ui.action("Planned trade deleted.") {
+                            withContext(journalIo) { journal.deletePlannedTrade(trade.id) }
+                            ui.refresh()
+                            ui.selected = null
+                        }
+                    }
+                ) { Text("Delete planned trade") }
+            },
+            dismissButton = { TextButton(onClick = { confirmingDelete = false }) { Text("Keep plan") } }
+        )
     }
     if (editing) {
         PlannedTradeDetailsEditor(journal, ui, trade) { saved ->
@@ -45,15 +82,17 @@ internal fun PlannedTradeJournal(journal: Journal, ui: UiState, trade: Trade) {
 }
 
 @Composable
-internal fun PlannedTradeReviewDetails(journal: Journal, trade: Trade, pictureRevision: Int = 0) {
+internal fun PlannedTradeReviewDetails(journal: Journal, ui: UiState, trade: Trade, pictureRevision: Int = 0) {
     val details = trade.details ?: return
-    Text("Strategy · ${details.strategy}")
-    Text("Timeframe · ${details.timeframe}")
-    if (details.feedback.isNotBlank()) {
-        Text("Trade feedback", style = MaterialTheme.typography.labelLarge)
-        Text(details.feedback)
-    }
+    TradeDetailFields("Setup", buildList {
+        add("Strategy" to details.strategy)
+        add("Timeframe" to details.timeframe)
+        details.candlePattern?.let { add("Candlestick confirmation" to it) }
+    })
+    TradeFeedback(details.feedback)
     if (details.hasPicture) {
+        TradeScreenshotHeader(journal, ui, TradeKey(TradeWorkflow.Planned, trade.id), "BTC/USDT",
+            trade.plan.direction, trade.closed ?: trade.created)
         val picture by produceState<Result<ImageBitmap?>?>(null, journal, trade.id, pictureRevision) {
             value = try {
                 Result.success(withContext(journalIo) { journal.plannedTradePicture(trade.id)?.let(::decodePicture) })
@@ -77,6 +116,7 @@ private fun PlannedTradeDetailsEditor(journal: Journal, ui: UiState, trade: Trad
     val existing = trade.details
     var strategyId by remember { mutableStateOf(existing?.strategyId) }
     var timeframeId by remember { mutableStateOf(existing?.timeframeId) }
+    var candlePattern by remember { mutableStateOf(existing?.candlePattern) }
     var feedback by remember { mutableStateOf(existing?.feedback.orEmpty()) }
     var attachment by remember { mutableStateOf<Path?>(null) }
     val canRecordExecution = trade.status == Status.Planned && trade.fills.isEmpty()
@@ -93,6 +133,8 @@ private fun PlannedTradeDetailsEditor(journal: Journal, ui: UiState, trade: Trad
     val strategy = strategies.firstOrNull { it.id == strategyId }
     val timeframes = ui.timeframes.filter { !it.archived || it.id == existing?.timeframeId }
     val timeframe = timeframes.firstOrNull { it.id == timeframeId }
+    val candlePatterns = (listOfNotNull(candlePattern) + commonCandlePatterns + ui.candlePatterns + strategy?.candlePatterns.orEmpty())
+        .distinctBy { it.lowercase() }.sortedBy { it.lowercase() }
     AlertDialog(
         onDismissRequest = { if (!ui.busy) close(false) },
         title = { Text("Trade details") },
@@ -137,6 +179,10 @@ private fun PlannedTradeDetailsEditor(journal: Journal, ui: UiState, trade: Trad
                         ui.refresh()
                         strategyId = saved.id
                     }, ui = ui)
+                Choice("Candlestick confirmation", candlePattern, candlePatterns,
+                    display = { it ?: "Select pattern" }, searchLabel = "Search candlestick patterns") {
+                    candlePattern = it
+                }
                 Field("Trade feedback (optional)", feedback, { feedback = it }, multiline = true)
                 OutlinedButton(enabled = !ui.busy, onClick = {
                     ui.action(showProgress = false) {
@@ -156,6 +202,7 @@ private fun PlannedTradeDetailsEditor(journal: Journal, ui: UiState, trade: Trad
                 val selectedTimeframe = requireNotNull(timeframe).id
                 val selectedFile = attachment
                 val notes = feedback
+                val selectedPattern = candlePattern
                 ui.action(if (recordExecution) "Trade closed." else "Trade details saved.") {
                     val execution = if (recordExecution) {
                         val zone = ZoneId.systemDefault()
@@ -170,7 +217,7 @@ private fun PlannedTradeDetailsEditor(journal: Journal, ui: UiState, trade: Trad
                     } else null
                     withContext(journalIo) {
                         journal.savePlannedTradeDetails(trade.id, selectedStrategy, selectedTimeframe,
-                            notes, selectedFile?.let(::readPicture), execution)
+                            notes, selectedFile?.let(::readPicture), execution, selectedPattern)
                     }
                     ui.refresh()
                     close(true)
